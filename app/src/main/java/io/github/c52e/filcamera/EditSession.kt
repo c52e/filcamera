@@ -103,7 +103,8 @@ class EditSession(private val context: Context,private val repository: PhotoRepo
                 val rgba=FilmOutput.buffer(prepared.width,prepared.height)
                 val rendered=timing.stage("nativeCall") {JSONObject(FilmEngine.render(assets.path,prepared.width,prepared.height,frozen,SystemClock.elapsedRealtimeNanos(),seed,rgba,prepared.pixels,prepared.gpuImage,captureEv=prepared.captureEv))}
                 check(!rendered.getBoolean("cancelled"))
-                val encoding=timing.stage("photoEncode") {PhotoOutput.write(rgba,prepared.width,prepared.height,file,prepared.framing)}
+                val captureMetadata=JpegCaptureMetadata.read(original.source,prepared.record.optJSONObject("captureExif"))
+                val encoding=timing.stage("photoEncode") {PhotoOutput.write(rgba,prepared.width,prepared.height,file,prepared.framing,captureMetadata)}
                 rendered.put("output",PhotoOutput.metadata(file,encoding))
                 rendered.put("framing",prepared.framing.json()).put("renderQuality","final").put("width",prepared.width).put("height",prepared.height)
                     .put("input",JSONObject().put("kind",original.kind).put("file",original.source.relativeTo(File(context.filesDir,"lab")).invariantSeparatorsPath))

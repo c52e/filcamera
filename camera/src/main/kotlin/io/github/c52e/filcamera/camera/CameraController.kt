@@ -17,11 +17,15 @@ import android.media.Image
 import android.media.ImageReader
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.SystemClock
 import android.util.Size
 import android.view.Surface
 import io.github.c52e.filcamera.imaging.FilmRecipe
 import io.github.c52e.filcamera.imaging.TimestampPairer
 import java.io.Closeable
+import java.time.Instant
+import java.time.OffsetDateTime
+import java.time.ZoneId
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 
@@ -35,7 +39,9 @@ data class CameraState(val ready: Boolean = false, val busy: Boolean = false, va
 class CapturedFrame internal constructor(
     val image: Image, val result: CaptureResult, val characteristics: CameraCharacteristics,
     val rotation: Int, val recipe: FilmRecipe, val captureEv: Float,
-    val whiteBalance: WhiteBalance=WhiteBalance(), val lens: LensRoute?=null, private val release: () -> Unit
+    val whiteBalance: WhiteBalance=WhiteBalance(), val lens: LensRoute?=null,
+    val captureTime: OffsetDateTime?, val captureTimeHasSubseconds: Boolean,
+    val exposureCompensationSteps: Int, private val release: () -> Unit
 ) : Closeable {
     private val closed = AtomicBoolean()
     override fun close() { if (closed.compareAndSet(false,true)) release() }
@@ -280,7 +286,10 @@ class CameraController(context: Context, private val state: (CameraState) -> Uni
     private var focusTimeout: Runnable? = null
     private var captureTimeout: Runnable? = null
     private var releaseTarget: (() -> Unit)? = null
-    private data class StillMetadata(val result: CaptureResult, val captureEv: Float)
+    private data class StillMetadata(
+        val result: CaptureResult, val captureEv: Float, val exposureCompensationSteps: Int,
+        val captureTime: OffsetDateTime?, val captureTimeHasSubseconds: Boolean
+    )
     private val pairer = TimestampPairer<ReaderOwner.Lease, StillMetadata>(2, { it.close() }) { lease, metadata ->
         val cc = chars
         if (!pending || cc == null) lease.close() else {
@@ -293,7 +302,8 @@ class CameraController(context: Context, private val state: (CameraState) -> Uni
                 android.util.Log.w("Camera2","Could not suspend preview requests",it)
             }
             emit(tr(Texts.string.saving_and_developing))
-            val frame = CapturedFrame(lease.image,metadata.result,cc,rotation,recipe,metadata.captureEv,shotWb,route) { lease.close() }
+            val frame = CapturedFrame(lease.image,metadata.result,cc,rotation,recipe,metadata.captureEv,shotWb,route,
+                metadata.captureTime,metadata.captureTimeHasSubseconds,metadata.exposureCompensationSteps) { lease.close() }
             try { captured(frame) } catch (e: Exception) { frame.close(); processing = false; restoreFocus(); emit(tr(Texts.string.could_not_start_processing_value, e.message)) }
             pairerClearLater()
         }
@@ -657,7 +667,7 @@ class CameraController(context: Context, private val state: (CameraState) -> Uni
         if (!pending || shooting) return
         shooting = true; focusTimeout?.let(handler::removeCallbacks)
         try {
-            val evStep = requireNotNull(info).evStep
+            val cameraInfo = requireNotNull(info)
             val revision = shotRevision
             val request = captureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
                 addTarget(requireNotNull(owner).reader.surface); controls(this)
@@ -669,6 +679,19 @@ class CameraController(context: Context, private val state: (CameraState) -> Uni
             }
             captureTimeout = Runnable { if (pending) abortCapture(tr(Texts.string.capture_timed_out_please_retry)) }.also { handler.postDelayed(it,10000) }
             session!!.capture(request.build(),object : CameraCaptureSession.CaptureCallback() {
+                private var captureTime: OffsetDateTime? = null
+                private var captureTimeHasSubseconds = false
+
+                override fun onCaptureStarted(s: CameraCaptureSession, request: CaptureRequest, timestamp: Long, frameNumber: Long) {
+                    if (s !== session || !pending || revision != shotRevision) return
+                    val elapsed = SystemClock.elapsedRealtimeNanos()
+                    val now = Instant.now()
+                    // Only REALTIME sensor timestamps share the elapsedRealtime clock.
+                    captureTimeHasSubseconds = cameraInfo.realtimeTimestamps && timestamp in 1..elapsed
+                    val exposureStart = if (captureTimeHasSubseconds) now.minusNanos(elapsed - timestamp) else now
+                    captureTime = exposureStart.atZone(ZoneId.systemDefault()).toOffsetDateTime()
+                }
+
                 override fun onCaptureCompleted(s: CameraCaptureSession, request: CaptureRequest, total: TotalCaptureResult) {
                     if (s !== session || !pending || revision != shotRevision) return
                     val result=sensorResult(total) ?: run {abortCapture(tr(Texts.string.raw_is_missing_physical_lens_calibration_results));return}
@@ -679,7 +702,7 @@ class CameraController(context: Context, private val state: (CameraState) -> Uni
                     }
                     val steps = result[CaptureResult.CONTROL_AE_EXPOSURE_COMPENSATION]
                         ?: requireNotNull(request[CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION])
-                    pairer.result(timestamp, StillMetadata(result, steps * evStep))
+                    pairer.result(timestamp, StillMetadata(result,steps * cameraInfo.evStep,steps,captureTime,captureTimeHasSubseconds))
                     unlock()
                 }
                 override fun onCaptureFailed(s: CameraCaptureSession, request: CaptureRequest, failure: CaptureFailure) { if (s === session && pending && revision == shotRevision) abortCapture(tr(Texts.string.capture_failed_value, failure.reason)) }

@@ -10,6 +10,11 @@ capture / Save copy are copied to `Pictures/FILCamera`. Exports and shares leave
 app sandbox at the user's request. System gallery copies remain after deleting an
 in-app photo. Uninstalling removes private originals; export them first.
 
+FILCamera processes photos and their metadata on your device. Newly generated JPGs
+may contain EXIF information such as capture date and time, time zone offset,
+camera make and model, exposure settings, and focal length. When you share a JPG,
+recipients can read this information.
+
 Local problem reports retain bounded recent actions, error snapshots and device/app
 versions in private, non-backed-up storage. Photos, location and document contents
 are not collected. Paths and URIs in diagnostic text are redacted. Users can review,

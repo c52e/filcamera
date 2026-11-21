@@ -76,3 +76,24 @@ internal class DngTiff(file: File): Closeable {
         tags[id]?.let {numbers(it).single()} ?: requireNotNull(default) {"Missing DNG tag $id"}
     override fun close()=input.close()
 }
+
+/** Some DNG writers, including Camera2's DngCreator, put EXIF fields directly in IFD0. */
+fun camera2DngAttributes(file: File): Map<String,String> = DngTiff(file).use { tiff ->
+    val root=tiff.directories.firstOrNull() ?: return@use emptyMap()
+    buildMap {
+        for ((id,name) in mapOf(271 to "Make",272 to "Model",36867 to "DateTimeOriginal")) {
+            root[id]?.takeIf { it.type==2 && it.count in 1..256 }?.let { put(name,tiff.text(it)) }
+        }
+        for ((id,name) in mapOf(34855 to "PhotographicSensitivity",41989 to "FocalLengthIn35mmFilm")) {
+            root[id]?.takeIf { it.type==3 && it.count==1 }?.let { put(name,tiff.numbers(it).single().toInt().toString()) }
+        }
+        for ((id,name) in mapOf(33434 to "ExposureTime",33437 to "FNumber",37386 to "FocalLength")) {
+            val tag=root[id] ?: continue
+            if (tag.type!=5 || tag.count!=1) continue
+            val pair=ByteBuffer.wrap(tiff.bytes(tag.offset,8)).order(tiff.order)
+            val numerator=pair.int.toLong() and 0xffffffffL
+            val denominator=pair.int.toLong() and 0xffffffffL
+            if (denominator!=0L) put(name,if (id==37386) "$numerator/$denominator" else (numerator.toDouble()/denominator).toString())
+        }
+    }
+}

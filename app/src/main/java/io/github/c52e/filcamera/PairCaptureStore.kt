@@ -54,7 +54,8 @@ class PairCaptureStore(private val context: Context) {
             require(frame.image.format==ImageFormat.RAW_SENSOR) { tr(Texts.string.this_session_did_not_provide_raw_for_comparison) }
             frame.use {
                 val rawResult=runCatching { timing.stage("rawMetadata") { RawMetadata.frame(frame) } }
-                val description=rawResult.mapCatching { DngRawFile.description(it,frame.rotation,JSONObject().put("captureEv",captureEv.toDouble())
+                val captureExif=JpegCaptureMetadata.atCapture(frame)
+                val description=rawResult.mapCatching { DngRawFile.description(it,frame.rotation,JSONObject().put("captureEv",captureEv.toDouble()).put("captureExif",captureExif)
                     .put("whiteBalance",whiteBalance(frame)).put("recipe",recipe.json()).put("grainSeed",grainSeed).put("captureId",id).put("framing",framing?.json() ?: JSONObject.NULL)
                     .put("rawEngineIdentity",JSONObject(context.assets.open("raw-vulkan/engine.json").bufferedReader().use { it.readText() }))) }
                 report.put("rawStorage",DngRawFile.FORMAT)
@@ -109,7 +110,7 @@ class PairCaptureStore(private val context: Context) {
                 val details=timing.stage("nativeCall") { JSONObject(FilmEngine.render(assets.path,w,h,recipe,
                     SystemClock.elapsedRealtimeNanos(),grainSeed,rgba,linear.cpuPixels,linear.gpuImage,captureEv=captureEv)) }
                 check(!details.getBoolean("cancelled"))
-                val encoding=timing.stage("photoEncode") { PhotoOutput.write(rgba,w,h,File(dir,"final.jpg"),selected) }
+                val encoding=timing.stage("photoEncode") { PhotoOutput.write(rgba,w,h,File(dir,"final.jpg"),selected,JpegCaptureMetadata.read(dngFile,captureExif)) }
                 report.put("output",PhotoOutput.metadata(File(dir,"final.jpg"),encoding))
                 report.put("resolvedSpatial",details.getJSONObject("resolvedSpatial"))
                     .put("render",details).put("status","complete").put("width",w).put("height",h)
