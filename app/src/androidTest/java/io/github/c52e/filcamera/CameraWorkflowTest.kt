@@ -92,8 +92,8 @@ class CameraWorkflowTest {
             assertEquals("complete",capture.getString("status"))
             assertEquals(0L,capture.getJSONObject("render").getJSONObject("gpuTransfers").getLong("intermediateReadbackBytes"))
             val version=checkNotNull(photo.latest)
-            val uri=owned {model.repository.publish(version)}
-            assertEquals(uri,owned {model.repository.publish(version)})
+            val uri=owned {model.repository.publish(photo,version)}
+            assertEquals(uri,owned {model.repository.publish(photo,version)})
             assertEquals(PairCaptureStore.hash(version.file),PreviewLut.digest(checkNotNull(app.contentResolver.openInputStream(uri)).use {it.readBytes()}))
             report.put("captureMs",capture.getJSONObject("timing").optDouble("totalMs"))
             stage("darkroom")

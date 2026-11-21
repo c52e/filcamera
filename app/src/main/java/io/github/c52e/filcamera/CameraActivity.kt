@@ -56,7 +56,9 @@ import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.text.SimpleDateFormat
@@ -98,16 +100,19 @@ class CameraActivity: ComponentActivity() {
     var asked by remember {mutableStateOf(prefs.getBoolean("cameraAsked",false))}
     val permissionRequest=rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {permission=it;LocalDiagnostics.event("APP.permission","camera=$it")}
     var exportId by rememberSaveable {mutableStateOf("")}
+    var exportName by rememberSaveable {mutableStateOf("")}
+    val exportScope=rememberCoroutineScope()
+    fun finishOriginalExport(uri: Uri?) {
+        val photo=ui.photos.firstOrNull {it.id==exportId}
+        val name=exportName
+        exportId=""
+        exportName=""
+        if(photo!=null && uri!=null) model.export(photo,uri,name)
+    }
     val importPhotos=rememberLauncherForActivityResult(PhotoImportContract()) {model.import(it)}
-    val exportDng=rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("image/x-adobe-dng")) {uri->
-        ui.photos.firstOrNull {it.id==exportId}?.let {photo->if(uri!=null) model.export(photo,uri)}
-    }
-    val exportJpeg=rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("image/jpeg")) {uri->
-        ui.photos.firstOrNull {it.id==exportId}?.let {photo->if(uri!=null) model.export(photo,uri)}
-    }
-    val exportHeic=rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("image/heic")) {uri->
-        ui.photos.firstOrNull {it.id==exportId}?.let {photo->if(uri!=null) model.export(photo,uri)}
-    }
+    val exportDng=rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("image/x-adobe-dng"),::finishOriginalExport)
+    val exportJpeg=rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("image/jpeg"),::finishOriginalExport)
+    val exportHeic=rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("image/heic"),::finishOriginalExport)
     var editExpanded by rememberSaveable {mutableStateOf(true)}
     LaunchedEffect(page) {LocalDiagnostics.event("UI.page",page);if(page!="edit") editExpanded=true}
     LaunchedEffect(edit.message) {if(edit.message.contains("FILCamera ")) model.message(edit.message)}
@@ -254,10 +259,30 @@ class CameraActivity: ComponentActivity() {
                     Text(tr(Texts.string.photo_actions),fontSize=22.sp)
                     if(version!=null) {
                         TextButton(onClick={val uri=FileProvider.getUriForFile(context,context.packageName+".photos",version.file);context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {type="image/jpeg";putExtra(Intent.EXTRA_STREAM,uri);clipData=android.content.ClipData.newRawUri(tr(Texts.string.photo),uri);addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)},tr(Texts.string.share_photo)));panel=""}) {Text(tr(Texts.string.share_jpg))}
-                        TextButton(onClick={model.publish(version);panel=""}) {Text(tr(Texts.string.save_to_system_gallery))}
+                        TextButton(onClick={model.publish(photo,version);panel=""}) {Text(tr(Texts.string.save_to_system_gallery))}
                         TextButton(onClick={deletion="version";panel=""}) {Text(tr(Texts.string.delete_this_developed_version))}
                     }
-                    TextButton(onClick={exportId=photo.id;if(photo.kind=="heic") exportHeic.launch("FILCamera_${photo.id}.heic") else if(photo.kind=="jpeg") exportJpeg.launch("FILCamera_${photo.id}.jpg") else exportDng.launch("FILCamera_${photo.id}.dng");panel=""}) {Text(tr(Texts.string.export_original))}
+                    TextButton(enabled=exportId.isEmpty(),onClick={
+                        panel=""
+                        exportScope.launch {
+                            try {
+                                val name=withContext(FilmWorker.dispatcher) {model.repository.originalExportName(photo)}
+                                if(page!="photo" || selectedId!=photo.id || exportId.isNotEmpty()) return@launch
+                                exportId=photo.id
+                                exportName=name
+                                when(photo.kind) {
+                                    "heic"->exportHeic.launch(name)
+                                    "jpeg"->exportJpeg.launch(name)
+                                    else->exportDng.launch(name)
+                                }
+                            } catch(e: CancellationException) {throw e}
+                            catch(e: Exception) {
+                                exportId=""
+                                exportName=""
+                                model.message(LocalDiagnostics.failure("IO-002","export-original",e.message ?: tr(Texts.string.operation_failed),e))
+                            }
+                        }
+                    }) {Text(tr(Texts.string.export_original))}
                     TextButton(onClick={deletion="photo";panel=""}) {Text(tr(Texts.string.delete_original_and_all_versions),color=MaterialTheme.colorScheme.error)}
                 }
             }

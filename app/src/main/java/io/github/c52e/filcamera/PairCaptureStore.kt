@@ -55,6 +55,7 @@ class PairCaptureStore(private val context: Context) {
             frame.use {
                 val rawResult=runCatching { timing.stage("rawMetadata") { RawMetadata.frame(frame) } }
                 val captureExif=JpegCaptureMetadata.atCapture(frame)
+                report.put("captureExif",captureExif)
                 val description=rawResult.mapCatching { DngRawFile.description(it,frame.rotation,JSONObject().put("captureEv",captureEv.toDouble()).put("captureExif",captureExif)
                     .put("whiteBalance",whiteBalance(frame)).put("recipe",recipe.json()).put("grainSeed",grainSeed).put("captureId",id).put("framing",framing?.json() ?: JSONObject.NULL)
                     .put("rawEngineIdentity",JSONObject(context.assets.open("raw-vulkan/engine.json").bufferedReader().use { it.readText() }))) }

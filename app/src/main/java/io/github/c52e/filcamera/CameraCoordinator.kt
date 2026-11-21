@@ -84,7 +84,7 @@ class CameraCoordinator(private val context: Context,private val repository: Pho
                 try {
                     val dir=PairCaptureStore(context).finish(item.id,item.snapshot,matchedPreview,frame,item.recipe,item.timing,item.metadata,item.framing)
                     val photo=item.timing.stage("catalogUpdate") {repository.scan().first {it.id==dir.name}}
-                    val warning=try {item.timing.stage("albumSave") {repository.publish(checkNotNull(photo.latest))};null} catch(e: Exception) {LocalDiagnostics.failure("SAVE-002","gallery-save",tr(Texts.string.photo_retained_gallery_save_failed_retry_from_the_photo_page),e)}
+                    val warning=try {item.timing.stage("albumSave") {repository.publish(photo,checkNotNull(photo.latest))};null} catch(e: Exception) {LocalDiagnostics.failure("SAVE-002","gallery-save",tr(Texts.string.photo_retained_gallery_save_failed_retry_from_the_photo_page),e)}
                     val delivered=JSONObject(photo.record.readText()).put("deliveryTiming",item.timing.json()).put("albumStatus",warning ?: "saved")
                     PhotoRepository.atomic(photo.record,delivered)
                     update {it.copy(completed=dir.name,message=warning ?: tr(Texts.string.saved_1f_s).format(item.timing.json().getDouble("totalMs")/1000))}

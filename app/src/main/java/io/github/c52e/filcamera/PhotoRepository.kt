@@ -7,9 +7,15 @@ import android.content.Context
 import android.content.ContentValues
 import android.net.Uri
 import android.provider.MediaStore
+import androidx.exifinterface.media.ExifInterface.TAG_DATETIME_ORIGINAL
 import io.github.c52e.filcamera.rawvulkan.DngRawFile
 import org.json.JSONObject
 import java.io.File
+import java.time.LocalDateTime
+import java.time.format.DateTimeFormatter
+import java.time.format.DateTimeParseException
+import java.time.format.ResolverStyle
+import java.util.Locale
 import java.util.UUID
 
 /** Files are authoritative; thumbnails may always be rebuilt. All IO on FilmWorker. */
@@ -163,9 +169,57 @@ class PhotoRepository(private val context: Context) {
         if(expected!=null) require(actual==expected) {tr(Texts.string.original_checksum_failed)}
         return actual
     }
-    fun exportOriginal(photo: Photo,uri: Uri) {
+    fun exportOriginal(photo: Photo,uri: Uri,suggestedName: String?=null) {
         verifySource(photo)
         checkNotNull(context.contentResolver.openOutputStream(uri,"w")).use {output->photo.source.inputStream().use {it.copyTo(output,65536)}}
+        val stem=suggestedName?.takeIf {it.isNotEmpty()}?.substringBeforeLast('.') ?: return
+        if(stem=="FILCamera_${photo.id}") return
+        val saved=json(album) ?: JSONObject()
+        val stems=exportStems(saved)
+        if(!stems.has(photo.id) && stem !in reservedStems(stems)) {
+            saved.put("exportStems",stems.put(photo.id,stem))
+            atomic(album,saved)
+        }
+    }
+    fun originalExportName(photo: Photo): String {
+        val saved=json(album) ?: JSONObject()
+        val stem=photoExportStem(photo,saved) ?: "FILCamera_${photo.id}"
+        val extension=if(photo.kind=="jpeg") "jpg" else photo.kind
+        return "$stem.$extension"
+    }
+
+    private fun photoExportStem(photo: Photo,saved: JSONObject): String? {
+        exportStems(saved).optString(photo.id).takeIf {it.isNotEmpty()}?.let {reserved->
+            return publishedStem(saved.optString(photo.id))?.takeUnless {it=="FILCamera_${photo.id}"} ?: reserved
+        }
+        val record=json(photo.record)
+        val recorded=record?.optJSONObject("captureExif") ?: record?.optJSONObject("captureRecipe")?.optJSONObject("captureExif")
+        val time=parseCaptureTime(recorded?.optString(TAG_DATETIME_ORIGINAL))
+            ?: photo.versions.firstOrNull {it.id==photo.id}?.let {base->
+                parseCaptureTime(JpegCaptureMetadata.read(base.file,null)[TAG_DATETIME_ORIGINAL])
+            }
+            ?: parseCaptureTime(JpegCaptureMetadata.read(photo.source,null)[TAG_DATETIME_ORIGINAL])
+            ?: return null
+        return availableExportStem(exportStems(saved),"FILCamera_${time.format(EXPORT_TIME)}")
+    }
+
+    private fun exportStems(saved: JSONObject)=saved.optJSONObject("exportStems") ?: JSONObject()
+
+    private fun reservedStems(stems: JSONObject)=stems.keys().asSequence().map(stems::getString).toSet()
+
+    private fun availableExportStem(stems: JSONObject,base: String): String {
+        val reserved=reservedStems(stems)
+        return generateSequence(1) {it+1}.map {index->
+            if(index==1) base else "${base}_${index.toString().padStart(2,'0')}"
+        }.first {candidate->candidate !in reserved && galleryEntry("$candidate.jpg")==null}
+    }
+
+    private fun publishedStem(uri: String): String? {
+        if(uri.isEmpty()) return null
+        val columns=arrayOf(MediaStore.Images.Media.DISPLAY_NAME,MediaStore.Images.Media.IS_PENDING)
+        return context.contentResolver.query(Uri.parse(uri),columns,null,null,null)?.use {cursor->
+            if(cursor.moveToFirst() && cursor.getInt(1)==0) cursor.getString(0)?.substringBeforeLast('.') else null
+        }
     }
     fun saveEdit(photo: Photo,temporary: File,details: JSONObject): Version {
         renders.mkdirs();val id="edit_"+UUID.randomUUID();val image=File(renders,"$id.jpg");val record=File(renders,"$id.json")
@@ -178,30 +232,64 @@ class PhotoRepository(private val context: Context) {
             return Version(id,image,record)
         } catch(e: Exception) {image.delete();record.delete();throw e} finally {pending.delete()}
     }
-    fun publish(version: Version): Uri {
+    fun publish(photo: Photo,version: Version): Uri {
         check(!failPublish) {tr(Texts.string.test_gallery_write_failed)}
         val resolver=context.contentResolver;val saved=json(album) ?: JSONObject()
         saved.optString(version.id).takeIf {it.isNotBlank()}?.let {text->
             val uri=Uri.parse(text)
-            if(runCatching {resolver.openFileDescriptor(uri,"r")?.use {true} ?: false}.getOrDefault(false)) return uri
-        }
-        val name="FILCamera_${version.id}.jpg";val path="Pictures/FILCamera/"
-        // Recover a completed/pending publication if the process died before recording its URI.
-        resolver.query(MediaStore.Images.Media.EXTERNAL_CONTENT_URI,arrayOf(MediaStore.Images.Media._ID,MediaStore.Images.Media.IS_PENDING),
-            "${MediaStore.Images.Media.DISPLAY_NAME}=? AND ${MediaStore.Images.Media.RELATIVE_PATH}=?",arrayOf(name,path),null)?.use {cursor->
-            while(cursor.moveToNext()) {
-                val uri=android.content.ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI,cursor.getLong(0))
-                if(cursor.getInt(1)==0) {saved.put(version.id,uri.toString());atomic(album,saved);return uri}
-                resolver.delete(uri,null,null)
+            val pending=resolver.query(uri,arrayOf(MediaStore.Images.Media.IS_PENDING),null,null,null)?.use {cursor->
+                if(cursor.moveToFirst()) cursor.getInt(0)!=0 else null
             }
+            if(pending==false && runCatching {resolver.openFileDescriptor(uri,"r")?.use {true} ?: false}.getOrDefault(false)) return uri
+            if(pending==true) resolver.delete(uri,null,null)
         }
-        val values=ContentValues().apply {put(MediaStore.Images.Media.DISPLAY_NAME,name);put(MediaStore.Images.Media.MIME_TYPE,"image/jpeg");put(MediaStore.Images.Media.RELATIVE_PATH,path);put(MediaStore.Images.Media.IS_PENDING,1)}
+        val legacyName="FILCamera_${version.id}.jpg"
+        // The UUID name also identifies an interrupted write before its URI was recorded.
+        galleryEntry(legacyName)?.let {(uri,pending)->
+            if(!pending) {saved.put(version.id,uri.toString());atomic(album,saved);return uri}
+            resolver.delete(uri,null,null)
+        }
+        val stems=exportStems(saved)
+        val photoStem=photoExportStem(photo,saved)
+        val stem=photoStem?.let {base->
+            if(version.id==photo.id) base else stems.optString(version.id).takeIf {it.isNotEmpty()}
+                ?: availableExportStem(stems,"${base}_edit")
+        }
+        val values=ContentValues().apply {put(MediaStore.Images.Media.DISPLAY_NAME,legacyName);put(MediaStore.Images.Media.MIME_TYPE,"image/jpeg");put(MediaStore.Images.Media.RELATIVE_PATH,GALLERY_PATH);put(MediaStore.Images.Media.IS_PENDING,1)}
         val uri=checkNotNull(resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI,values))
         try {
             checkNotNull(resolver.openOutputStream(uri)).use {out->version.file.inputStream().use {it.copyTo(out,65536)}}
-            check(resolver.update(uri,ContentValues().apply {put(MediaStore.Images.Media.IS_PENDING,0)},null,null)==1)
+            // Record the URI while the row is still pending, so recovery never guesses by timestamp.
+            if(photoStem!=null && stem!=null) {
+                if(!stems.has(photo.id)) stems.put(photo.id,photoStem)
+                saved.put("exportStems",stems.put(version.id,stem))
+            }
+            saved.put(version.id,uri.toString());atomic(album,saved)
+            val published=ContentValues().apply {
+                if(stem!=null) put(MediaStore.Images.Media.DISPLAY_NAME,"$stem.jpg")
+                put(MediaStore.Images.Media.IS_PENDING,0)
+            }
+            check(resolver.update(uri,published,null,null)==1)
         } catch(e: Exception) {resolver.delete(uri,null,null);throw e}
-        saved.put(version.id,uri.toString());atomic(album,saved);return uri
+        return uri
+    }
+
+    private fun galleryEntry(name: String): Pair<Uri,Boolean>? {
+        val collection=MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+        val query=android.os.Bundle().apply {
+            putString(android.content.ContentResolver.QUERY_ARG_SQL_SELECTION,
+                "${MediaStore.Images.Media.DISPLAY_NAME}=? AND ${MediaStore.Images.Media.RELATIVE_PATH}=?")
+            putStringArray(android.content.ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS,arrayOf(name,GALLERY_PATH))
+            if(android.os.Build.VERSION.SDK_INT>=30) putInt(MediaStore.QUERY_ARG_MATCH_PENDING,MediaStore.MATCH_INCLUDE)
+        }
+        val uri=if(android.os.Build.VERSION.SDK_INT==29) {
+            @Suppress("DEPRECATION")
+            MediaStore.setIncludePending(collection)
+        } else collection
+        return context.contentResolver.query(uri,arrayOf(MediaStore.Images.Media._ID,MediaStore.Images.Media.IS_PENDING),query,null)?.use {cursor->
+            if(cursor.moveToFirst()) android.content.ContentUris.withAppendedId(collection,cursor.getLong(0)) to (cursor.getInt(1)!=0)
+            else null
+        }
     }
     fun deleteVersion(photo: Photo,version: Version) {
         require(version in photo.versions)
@@ -220,6 +308,13 @@ class PhotoRepository(private val context: Context) {
         }
     }
     companion object {
+        private const val GALLERY_PATH="Pictures/FILCamera/"
+        private val EXIF_TIME=DateTimeFormatter.ofPattern("uuuu:MM:dd HH:mm:ss",Locale.ROOT).withResolverStyle(ResolverStyle.STRICT)
+        private val EXPORT_TIME=DateTimeFormatter.ofPattern("uuuuMMdd_HHmmss",Locale.ROOT)
+        private fun parseCaptureTime(value: String?): LocalDateTime? = try {
+            value?.let {LocalDateTime.parse(it.trim(),EXIF_TIME)}?.takeIf {it.year in 1..9999}
+        } catch(_: DateTimeParseException) {null}
+
         private const val MAX_IMPORT_FILE_BYTES=256L*1024*1024
         fun atomic(file: File,value: JSONObject) {
             file.parentFile!!.mkdirs();val pending=File(file.parentFile,file.name+".pending")

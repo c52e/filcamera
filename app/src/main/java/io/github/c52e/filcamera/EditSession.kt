@@ -110,7 +110,7 @@ class EditSession(private val context: Context,private val repository: PhotoRepo
                     .put("input",JSONObject().put("kind",original.kind).put("file",original.source.relativeTo(File(context.filesDir,"lab")).invariantSeparatorsPath))
                     .put("timing",timing.json()).put("engineIdentity",JSONObject(context.assets.open("preview/engine.json").bufferedReader().use {it.readText()}))
                 result=repository.saveEdit(original,file,rendered)
-                try {repository.publish(result)} catch(e: Exception) {error=LocalDiagnostics.failure("SAVE-002","gallery-save",tr(Texts.string.copy_retained_gallery_save_failed_you_can_retry),e)}
+                try {repository.publish(original,result)} catch(e: Exception) {error=LocalDiagnostics.failure("SAVE-002","gallery-save",tr(Texts.string.copy_retained_gallery_save_failed_you_can_retry),e)}
             } catch(e: OutOfMemoryError) {error=LocalDiagnostics.failure("EDIT-003","editor-memory",tr(Texts.string.out_of_memory_original_and_previous_result_retained),e)}
             catch(e: Exception) {error=LocalDiagnostics.failure("SAVE-001","editor-save",e.message ?: tr(Texts.string.operation_failed),e)}
             finally {file.delete();input.close();FilmEngine.close()}
