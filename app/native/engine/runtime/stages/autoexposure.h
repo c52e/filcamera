@@ -102,7 +102,7 @@ void small_preview(const double* in, int w, int h, int max_size,
 // auto_exposure is on). Returns the EV applied.
 double apply_auto_exposure(double* image, int w, int h, AeColorSpace cs,
                            bool apply_cctf_decoding, AeMethod method,
-                           bool known_method, int preview_max_size = 256);
+                           bool known_method, int preview_max_size = 256, double capture_ev = 0.0);
 
 // Metering-only variant reading the caller's FLOAT32 frame directly — no
 // full-resolution float64 copy (EXPORT_FASTPATH item 4). Byte-identical EV to

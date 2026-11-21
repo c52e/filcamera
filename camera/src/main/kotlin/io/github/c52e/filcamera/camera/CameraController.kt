@@ -34,7 +34,8 @@ data class CameraState(val ready: Boolean = false, val busy: Boolean = false, va
 /** The receiver owns the Image until close(). Retiring the camera cannot invalidate that Image. */
 class CapturedFrame internal constructor(
     val image: Image, val result: CaptureResult, val characteristics: CameraCharacteristics,
-    val rotation: Int, val recipe: FilmRecipe, val whiteBalance: WhiteBalance=WhiteBalance(), val lens: LensRoute?=null, private val release: () -> Unit
+    val rotation: Int, val recipe: FilmRecipe, val captureEv: Float,
+    val whiteBalance: WhiteBalance=WhiteBalance(), val lens: LensRoute?=null, private val release: () -> Unit
 ) : Closeable {
     private val closed = AtomicBoolean()
     override fun close() { if (closed.compareAndSet(false,true)) release() }
@@ -279,7 +280,8 @@ class CameraController(context: Context, private val state: (CameraState) -> Uni
     private var focusTimeout: Runnable? = null
     private var captureTimeout: Runnable? = null
     private var releaseTarget: (() -> Unit)? = null
-    private val pairer = TimestampPairer<ReaderOwner.Lease, CaptureResult>(2, { it.close() }) { lease, result ->
+    private data class StillMetadata(val result: CaptureResult, val captureEv: Float)
+    private val pairer = TimestampPairer<ReaderOwner.Lease, StillMetadata>(2, { it.close() }) { lease, metadata ->
         val cc = chars
         if (!pending || cc == null) lease.close() else {
             pending = false
@@ -291,7 +293,7 @@ class CameraController(context: Context, private val state: (CameraState) -> Uni
                 android.util.Log.w("Camera2","Could not suspend preview requests",it)
             }
             emit(tr(Texts.string.saving_and_developing))
-            val frame = CapturedFrame(lease.image,result,cc,rotation,recipe,shotWb,route) { lease.close() }
+            val frame = CapturedFrame(lease.image,metadata.result,cc,rotation,recipe,metadata.captureEv,shotWb,route) { lease.close() }
             try { captured(frame) } catch (e: Exception) { frame.close(); processing = false; restoreFocus(); emit(tr(Texts.string.could_not_start_processing_value, e.message)) }
             pairerClearLater()
         }
@@ -655,6 +657,8 @@ class CameraController(context: Context, private val state: (CameraState) -> Uni
         if (!pending || shooting) return
         shooting = true; focusTimeout?.let(handler::removeCallbacks)
         try {
+            val evStep = requireNotNull(info).evStep
+            val revision = shotRevision
             val request = captureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
                 addTarget(requireNotNull(owner).reader.surface); controls(this)
                 // Request RAW metadata only on stills; rotation is stored with the DNG.
@@ -666,14 +670,20 @@ class CameraController(context: Context, private val state: (CameraState) -> Uni
             captureTimeout = Runnable { if (pending) abortCapture(tr(Texts.string.capture_timed_out_please_retry)) }.also { handler.postDelayed(it,10000) }
             session!!.capture(request.build(),object : CameraCaptureSession.CaptureCallback() {
                 override fun onCaptureCompleted(s: CameraCaptureSession, request: CaptureRequest, total: TotalCaptureResult) {
-                    if (s !== session || !pending) return
+                    if (s !== session || !pending || revision != shotRevision) return
                     val result=sensorResult(total) ?: run {abortCapture(tr(Texts.string.raw_is_missing_physical_lens_calibration_results));return}
                     val timestamp = result[CaptureResult.SENSOR_TIMESTAMP]
-                    if (timestamp == null) abortCapture(tr(Texts.string.missing_sensor_timestamp)) else pairer.result(timestamp,result)
+                    if (timestamp == null) {
+                        abortCapture(tr(Texts.string.missing_sensor_timestamp))
+                        return
+                    }
+                    val steps = result[CaptureResult.CONTROL_AE_EXPOSURE_COMPENSATION]
+                        ?: requireNotNull(request[CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION])
+                    pairer.result(timestamp, StillMetadata(result, steps * evStep))
                     unlock()
                 }
-                override fun onCaptureFailed(s: CameraCaptureSession, request: CaptureRequest, failure: CaptureFailure) { if (s === session) abortCapture(tr(Texts.string.capture_failed_value, failure.reason)) }
-                override fun onCaptureBufferLost(s: CameraCaptureSession, request: CaptureRequest, target: Surface, frameNumber: Long) { if (s === session) abortCapture(tr(Texts.string.photo_buffer_was_lost)) }
+                override fun onCaptureFailed(s: CameraCaptureSession, request: CaptureRequest, failure: CaptureFailure) { if (s === session && pending && revision == shotRevision) abortCapture(tr(Texts.string.capture_failed_value, failure.reason)) }
+                override fun onCaptureBufferLost(s: CameraCaptureSession, request: CaptureRequest, target: Surface, frameNumber: Long) { if (s === session && pending && revision == shotRevision) abortCapture(tr(Texts.string.photo_buffer_was_lost)) }
             },handler)
         } catch (e: Exception) { abortCapture(tr(Texts.string.capture_failed_value_2, e.message),e) }
     }

@@ -196,6 +196,7 @@ Session::~Session(){close();active=previous;}
 void Session::close() noexcept {scannerWidth=0;scannerSigma=scannerAmount=0;spatialStarted=false;spatialResident=false;chainPhase=0;chainCount=0;uploaded=readback=0;filmCacheEnabled_=filmValid=false;filmCacheStatus="disabled";requestedFilm={};cachedFilm={};impl.reset();std::vector<float>().swap(table);std::vector<float>().swap(auxiliary);}
 void Session::reset() noexcept {close();}
 Session& Session::current(){if(!active) throw std::runtime_error("GPU session scope missing");return *active;}
+float Session::captureExposureBias() noexcept {return active ? active->captureEv : 0.0f;}
 void Session::run(const float* input,float* output,size_t count,const uint32_t* shader,size_t shaderBytes,float threshold,float limit,float power,uint32_t operation) {
     try {
         if(spatialResident) {

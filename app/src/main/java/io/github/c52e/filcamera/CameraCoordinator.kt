@@ -164,6 +164,7 @@ class CameraCoordinator(private val context: Context,private val repository: Pho
         controller.start(texture,surface,release,route,serial,targetMm=selected?.targetMm) {info->
             main.post {if(active && serial==switchSerial && next===view) {
                 next.sourceWidth=info.preview.width;next.sourceHeight=info.preview.height;next.realtimeTimestamps=info.realtimeTimestamps
+                effect.exposureCompensationEv=info.ev * info.evStep
                 mutable.value=mutable.value.copy(info=info,ev=info.ev);refreshFraming()
             }}
         }
@@ -225,7 +226,13 @@ class CameraCoordinator(private val context: Context,private val repository: Pho
     internal fun frameProbe()=effect.frameProbe()
     internal fun setPreviewFailureLimitForTest(maxPixels: Long)=controller.setPreviewFailureLimitForTest(maxPixels)
     internal fun previewFailureCountForTest()=controller.previewFailureCountForTest()
-    fun exposure(value: Int) {val info=mutable.value.info ?: return;val v=value.coerceIn(info.evMin,info.evMax);controller.setExposureCompensation(v);mutable.value=mutable.value.copy(ev=v)}
+    fun exposure(value: Int) {
+        val info=mutable.value.info ?: return
+        val ev=value.coerceIn(info.evMin,info.evMax)
+        controller.setExposureCompensation(ev)
+        effect.exposureCompensationEv=ev * info.evStep
+        mutable.value=mutable.value.copy(ev=ev)
+    }
     fun changeRecipe(value: FilmRecipe) {
         val colorChanged=recipe.colorHash!=value.colorHash;recipe=value
         if(colorChanged) {revision++;needsLut=true;if(request>0) FilmEngine.cancelBake(request);scheduleLut()}

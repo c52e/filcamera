@@ -31,9 +31,9 @@ class GpuFilmCacheTest {
             val base=FilmRecipe() // All spatial effects, including fixed-seed grain.
             var prepared=input.prepare(source,sourceHash,CaptureTiming(),false,{false})
             var output=FilmOutput.buffer(prepared.width,prepared.height)
-            fun render(label: String,recipe: FilmRecipe=base,seed: Long=123,enabled: Boolean=true): JSONObject {
+            fun render(label: String,recipe: FilmRecipe=base,seed: Long=123,enabled: Boolean=true,captureEv: Float=0f): JSONObject {
                 val result=JSONObject(FilmEngine.render(assets.path,prepared.width,prepared.height,recipe,
-                    SystemClock.elapsedRealtimeNanos(),seed,output,prepared.pixels,prepared.gpuImage,cacheFilm=enabled))
+                    SystemClock.elapsedRealtimeNanos(),seed,output,prepared.pixels,prepared.gpuImage,cacheFilm=enabled,captureEv=captureEv))
                 check(!result.getBoolean("cancelled"))
                 val digest=MessageDigest.getInstance("SHA-256")
                 digest.update(output.duplicate().apply {clear()})
@@ -93,6 +93,14 @@ class GpuFilmCacheTest {
                     val hit=render("$label-hit",recipe);state(hit,"hit");equal(changed,hit)
                     val control=render("$label-control",recipe,enabled=false);equal(control,changed)
                 }
+                val neutral=render("capture-ev-neutral")
+                for(ev in listOf(-1f,1f)) {
+                    val changed=render("capture-ev-$ev",captureEv=ev)
+                    state(changed,"miss")
+                    check(changed.getString("rgbaSha256")!=neutral.getString("rgbaSha256"))
+                    equal(changed,render("capture-ev-control-$ev",enabled=false,captureEv=ev))
+                }
+                equal(neutral,render("capture-ev-reset"))
                 render("seed-prime")
                 val seedChanged=render("seed-invalidated",seed=124);state(seedChanged,"miss")
                 equal(seedChanged,render("seed-control",seed=124,enabled=false))

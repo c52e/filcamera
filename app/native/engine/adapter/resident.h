@@ -18,13 +18,13 @@ struct FilmCacheKey {
     int storage=0;
     bool relaxed=false,dirSpatial=false;
     float filmDiffusionStrength=0,grainStrength=0,halationStrength=0;
-    float exposure=0,gamma=1;
+    float exposure=0,captureEv=0,gamma=1;
     std::string profile;
     bool operator==(const FilmCacheKey& b) const {
         return std::tie(inputImage,width,height,seed,optimizations,workgroup,storage,relaxed,
-                        dirSpatial,filmDiffusionStrength,grainStrength,halationStrength,exposure,gamma,profile)==
+                        dirSpatial,filmDiffusionStrength,grainStrength,halationStrength,exposure,captureEv,gamma,profile)==
                std::tie(b.inputImage,b.width,b.height,b.seed,b.optimizations,b.workgroup,b.storage,b.relaxed,
-                        b.dirSpatial,b.filmDiffusionStrength,b.grainStrength,b.halationStrength,b.exposure,b.gamma,b.profile);
+                        b.dirSpatial,b.filmDiffusionStrength,b.grainStrength,b.halationStrength,b.exposure,b.captureEv,b.gamma,b.profile);
     }
 };
 class Session {
@@ -52,6 +52,7 @@ public:
     // Borrowed only for the synchronous JNI render; never retained across requests.
     void* rgbaTarget=nullptr;
     bool rgbaReady=false;
+    float captureEv=0;
     uint64_t inputImage=0;
     int scannerWidth=0;
     float scannerSigma=0,scannerAmount=0;
@@ -80,6 +81,7 @@ public:
     uint32_t pipelineCreates() const;
     uint32_t bufferCreates() const;
     static Session& current();
+    static float captureExposureBias() noexcept;
 };
 // A lexical lease, not a CPU-pointer cache. An incomplete scope discards GPU state.
 class FilmScan {

@@ -10,6 +10,7 @@ class FilmTableEffect() : PreviewEffect {
     private var texture=0
     private var meter=PreviewMeter()
     @Volatile var meteringEnabled=true
+    @Volatile var exposureCompensationEv=0f
     @Volatile var appliedEv=0f; private set
     @Volatile var targetEv=0f; private set
     private var lastMeter=0L
@@ -83,14 +84,15 @@ class FilmTableEffect() : PreviewEffect {
         if(meteringEnabled && (lastMeter==0L || timestampNs-lastMeter>=100_000_000L)) {
             val w=if(aspect>=1f) 256 else (256*aspect).roundToInt().coerceIn(1,256)
             val h=if(aspect>=1f) (256/aspect).roundToInt().coerceIn(1,256) else 256
-            targetEv=meter.measure(texture,matrix,cosine,sine,w,h).coerceIn(-4f,2f)
+            targetEv=meter.measure(texture,matrix,cosine,sine,w,h)
             lastMeter=timestampNs
         }
-        appliedEv=smoothing.update(targetEv,meteringEnabled,timestampNs)
+        appliedEv=smoothing.update(targetEv,meteringEnabled,timestampNs,exposureCompensationEv)
     }
     override fun metadata(): Map<String,String> {
         val table=selected
         return mapOf("meter" to "gpu-center-weighted-256-v1","enabled" to meteringEnabled.toString(),
+        "exposureCompensationEv" to exposureCompensationEv.toString(),
         "appliedEv" to appliedEv.toString(),"targetEv" to targetEv.toString(),"smoothingSeconds" to "0.35", "lutSource" to (table?.source ?: "isp"), "lutSha256" to (table?.sha256 ?: ""), "lutKey" to (table?.key ?: ""),"recipe" to (table?.recipe?.json()?.toString() ?: ""),"recipeHash" to (table?.recipe?.hash ?: ""),"colorRecipeHash" to (table?.recipe?.colorHash ?: ""),"omittedEffects" to "DIR spatial,Film diffusion,Print diffusion,Grain,Halation,Scanner sharpening")
     }
     override fun bind(program: Int) {

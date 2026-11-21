@@ -10,7 +10,7 @@ object FilmEngine {
     private external fun renderNative(assets: String,width: Int,height: Int,ev: Float,request: Long,compensatePrint: Boolean,
         gamma: Float,printEv: Float,contrast: Float,magenta: Float,yellow: Float,filmProfile: String,paperProfile: String,
         dirSpatial: Boolean,filmDiffusionStrength: Float,printDiffusionStrength: Float,grainStrength: Float,halationStrength: Float,
-        seed: Long,rgba: ByteBuffer,pixels: ByteBuffer?,gpuImage: Long,cacheFilm: Boolean): String
+        seed: Long,rgba: ByteBuffer,pixels: ByteBuffer?,gpuImage: Long,cacheFilm: Boolean,captureEv: Float): String
     external fun cancel(request: Long)
     external fun close()
     external fun renderStage(request: Long): String
@@ -26,11 +26,11 @@ object FilmEngine {
     external fun liveGpuImages(): Long
     private external fun bakeNative(assets: String, requestId: Long, outputPath: String, ev: Float, compensatePrint: Boolean, gamma: Float, printEv: Float, contrast: Float, magenta: Float, yellow: Float, filmProfile: String, paperProfile: String): String
     fun render(assets: String,width: Int,height: Int,recipe: FilmRecipe,request: Long,seed: Long,rgba: ByteBuffer,
-        pixels: ByteBuffer?=null,gpuImage: Long=0,cacheFilm: Boolean=false): String =
+        pixels: ByteBuffer?=null,gpuImage: Long=0,cacheFilm: Boolean=false,captureEv: Float=0f): String =
         annotate(renderNative(assets,width,height,recipe.filmEv,request,recipe.compensate,recipe.gamma,recipe.printEv,recipe.paperContrast,recipe.magenta.toFloat(),recipe.yellow.toFloat(),recipe.filmProfile,recipe.resolvedPaperProfile,recipe.dirSpatial,
             recipe.filmDiffusionStrength.toFloat()/FilmRecipe.STRENGTH_UNIT,recipe.printDiffusionStrength.toFloat()/FilmRecipe.STRENGTH_UNIT,
             recipe.grainStrength.toFloat()/FilmRecipe.STRENGTH_UNIT,recipe.halationStrength.toFloat()/FilmRecipe.STRENGTH_UNIT,
-            seed,rgba,pixels,gpuImage,cacheFilm),recipe,seed)
+            seed,rgba,pixels,gpuImage,cacheFilm,captureEv),recipe,seed)
     fun bakePreviewLut(assets: String,requestId: Long,outputPath: String,recipe: FilmRecipe=FilmRecipe()): String =
         annotate(bakeNative(assets,requestId,outputPath,recipe.filmEv,recipe.compensate,recipe.gamma,recipe.printEv,recipe.paperContrast,recipe.magenta.toFloat(),recipe.yellow.toFloat(),recipe.filmProfile,recipe.resolvedPaperProfile),recipe.withoutSpatial())
     private fun annotate(result: String,recipe: FilmRecipe,seed: Long=0): String {

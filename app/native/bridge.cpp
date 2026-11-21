@@ -222,13 +222,13 @@ extern "C" JNIEXPORT jstring JNICALL Java_io_github_c52e_filcamera_FilmEngine_re
     JNIEnv* env,jobject,jstring assets,jint width,jint height,jfloat ev,jlong request,jboolean compensatePrint,
     jfloat gamma,jfloat printEv,jfloat contrast,jfloat magenta,jfloat yellow,jstring filmProfile,jstring paperProfile,
     jboolean dirSpatial,jfloat filmDiffusionStrength,jfloat printDiffusionStrength,jfloat grainStrength,jfloat halationStrength,
-    jlong seed,jobject rgba,jobject memoryInput,jlong gpuImage,jboolean cacheFilm) {
+    jlong seed,jobject rgba,jobject memoryInput,jlong gpuImage,jboolean cacheFilm,jfloat captureEv) {
     long long id=request;RenderScope progress(id);
     try {
         fc_gpu_reset_counts();
         fc_gpu_clear_memory_error();
         Utf a(env,assets),f(env,filmProfile),paper(env,paperProfile);
-        if(width<1 || height<1 || width>16384 || height>16384 || size_t(width)*height>FC_MAX_PIXELS || !std::isfinite(ev) || std::abs(ev)>2 || id<=0)
+        if(width<1 || height<1 || width>16384 || height>16384 || size_t(width)*height>FC_MAX_PIXELS || !std::isfinite(ev) || std::abs(ev)>2 || !std::isfinite(std::exp2(float(std::abs(captureEv)))) || id<=0)
             throw std::runtime_error("Unsupported dimensions or exposure");
         if(cancelled(&id)) return env->NewStringUTF("{\"cancelled\":true}");
         size_t count=size_t(width)*height*3;
@@ -251,9 +251,10 @@ extern "C" JNIEXPORT jstring JNICALL Java_io_github_c52e_filcamera_FilmEngine_re
         struct PackedScope {
             audit::Session& gpu;
             PackedScope(audit::Session& g,void* p):gpu(g){gpu.rgbaTarget=p;gpu.rgbaReady=false;}
-            ~PackedScope(){gpu.rgbaTarget=nullptr;gpu.rgbaReady=false;gpu.inputImage=0;}
+            ~PackedScope(){gpu.rgbaTarget=nullptr;gpu.rgbaReady=false;gpu.inputImage=0;gpu.captureEv=0;}
         } packedScope(context->gpu,packed);
         context->gpu.inputImage=uint64_t(gpuImage);
+        context->gpu.captureEv=captureEv;
         auto p=modelParams(context->engine.get(),ev,compensatePrint,true,gamma,printEv,contrast,magenta,yellow,f.bytes,paper.bytes);
         if(seed<0 || seed>0xffffffffLL) throw std::runtime_error("Invalid grain seed");
         for(float strength:{filmDiffusionStrength,printDiffusionStrength,grainStrength,halationStrength}) {
@@ -296,7 +297,7 @@ extern "C" JNIEXPORT jstring JNICALL Java_io_github_c52e_filcamera_FilmEngine_re
         filmKey.storage=fc_gpu_selected_storage();filmKey.relaxed=fc_gpu_relaxed();
         filmKey.dirSpatial=dirSpatial;filmKey.filmDiffusionStrength=filmDiffusionStrength;
         filmKey.grainStrength=grainStrength;filmKey.halationStrength=halationStrength;
-        filmKey.exposure=ev;filmKey.gamma=gamma;filmKey.profile=f.bytes;
+        filmKey.captureEv=captureEv;filmKey.exposure=ev;filmKey.gamma=gamma;filmKey.profile=f.bytes;
         context->gpu.configureFilmCache(cacheFilm && deviceInput && !p.scan_film?&filmKey:nullptr);
 
         spk_image in{pixels,width,height,SPK_CS_PROPHOTO},out{};

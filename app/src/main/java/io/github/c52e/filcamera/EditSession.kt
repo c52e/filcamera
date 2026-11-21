@@ -63,7 +63,7 @@ class EditSession(private val context: Context,private val repository: PhotoRepo
                 val assets=prepareFilmAssets(context,::current)
                 val seed=requireNotNull(FilmEngine.recordedSeed(prepared.record))
                 val rgba=FilmOutput.buffer(prepared.width,prepared.height)
-                val result=timing.stage("nativeCall") {JSONObject(FilmEngine.render(assets.path,prepared.width,prepared.height,requested,id,seed,rgba,prepared.pixels,prepared.gpuImage,cacheFilm=true))}
+                val result=timing.stage("nativeCall") {JSONObject(FilmEngine.render(assets.path,prepared.width,prepared.height,requested,id,seed,rgba,prepared.pixels,prepared.gpuImage,cacheFilm=true,captureEv=prepared.captureEv))}
                 if(result.getBoolean("cancelled") || !current()) throw InterruptedException()
                 timing.stage("photoEncode") {PhotoOutput.write(rgba,prepared.width,prepared.height,file,prepared.framing)}
                 rendered=true
@@ -101,7 +101,7 @@ class EditSession(private val context: Context,private val repository: PhotoRepo
                 val assets=prepareFilmAssets(context)
                 val seed=requireNotNull(FilmEngine.recordedSeed(prepared.record))
                 val rgba=FilmOutput.buffer(prepared.width,prepared.height)
-                val rendered=timing.stage("nativeCall") {JSONObject(FilmEngine.render(assets.path,prepared.width,prepared.height,frozen,SystemClock.elapsedRealtimeNanos(),seed,rgba,prepared.pixels,prepared.gpuImage))}
+                val rendered=timing.stage("nativeCall") {JSONObject(FilmEngine.render(assets.path,prepared.width,prepared.height,frozen,SystemClock.elapsedRealtimeNanos(),seed,rgba,prepared.pixels,prepared.gpuImage,captureEv=prepared.captureEv))}
                 check(!rendered.getBoolean("cancelled"))
                 val encoding=timing.stage("photoEncode") {PhotoOutput.write(rgba,prepared.width,prepared.height,file,prepared.framing)}
                 rendered.put("output",PhotoOutput.metadata(file,encoding))

@@ -1144,7 +1144,7 @@ void preprocess_geometry(const spk_image* in, const spk_params* p,
                     throw std::runtime_error("Unsupported resident metering mode");
                 if(!fc_gpu_meter(audit::Session::current().inputImage,&ev)) throw std::runtime_error("GPU auto-exposure failed");
             } else ev=spk::measure_auto_exposure_ev_f32(in->data,w,h,spk::AeColorSpace::kProPhotoRGB,p->input_cctf_decoding!=0,method,known);
-            out->gain = std::pow(2.0, ev);
+            out->gain = std::pow(2.0, ev + audit::Session::captureExposureBias());
         }
         *width = w;
         *height = h;
@@ -1169,7 +1169,7 @@ void preprocess_geometry(const spk_image* in, const spk_params* p,
         spk::apply_auto_exposure(src.data(), w, h,
                                  spk::AeColorSpace::kProPhotoRGB,
                                  /*apply_cctf_decoding=*/p->input_cctf_decoding != 0,
-                                 method, known);
+                                 method, known, 256, audit::Session::captureExposureBias());
     }
 
     if (geometry_noop) {

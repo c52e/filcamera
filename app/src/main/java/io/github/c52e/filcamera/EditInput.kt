@@ -12,6 +12,7 @@ import java.nio.ByteBuffer
 class EditInput {
     data class Prepared(val pixels: ByteBuffer?,val width: Int,val height: Int,val record: JSONObject,val framing: CaptureFraming,val owner: VulkanRawDeveloper.FilmInput) {
         val gpuImage get()=owner.gpuImage
+        val captureEv get()=record.optDouble("captureEv",0.0).toFloat()
     }
     private var key=""
     private var ready: Prepared?=null

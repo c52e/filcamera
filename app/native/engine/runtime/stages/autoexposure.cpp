@@ -377,13 +377,13 @@ void small_preview(const double* in, int w, int h, int max_size,
 
 double apply_auto_exposure(double* image, int w, int h, AeColorSpace cs,
                            bool apply_cctf_decoding, AeMethod method,
-                           bool known_method, int preview_max_size) {
+                           bool known_method, int preview_max_size, double capture_ev) {
     std::vector<double> prev;
     int pw = 0, ph = 0;
     small_preview(image, w, h, preview_max_size, &prev, &pw, &ph);
     double ev = measure_autoexposure_ev(prev.data(), pw, ph, cs,
                                         apply_cctf_decoding, method,
-                                        known_method);
+                                        known_method) + capture_ev;
     const double gain = std::pow(2.0, ev);
     const size_t n = static_cast<size_t>(w) * h * 3;
     // Full-resolution f64 gain, 37.5 M elements at 12.5 MP, previously serial.

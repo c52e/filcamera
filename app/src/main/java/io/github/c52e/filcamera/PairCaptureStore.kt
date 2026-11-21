@@ -34,6 +34,7 @@ class PairCaptureStore(private val context: Context) {
         val dir=File(lab,"pairs/$id").apply { mkdirs() }
         var ownedInput: VulkanRawDeveloper.FilmInput?=null
         val grainSeed=PreviewLut.digest(id.toByteArray(Charsets.UTF_8)).take(8).toLong(16)
+        val captureEv=frame.captureEv
         val report=JSONObject().put("schema",1).put("status","incomplete")
             .put("pairing",if(snapshot==null) "raw-only" else "preceding preview; not synchronized RAW frame")
             .put("previewTimestampNs",snapshot?.timestampNs ?: 0L).put("previewMetadataMatched",previewResult!=null)
@@ -44,6 +45,7 @@ class PairCaptureStore(private val context: Context) {
             .put("previewWidth",snapshot?.width ?: 0).put("previewHeight",snapshot?.height ?: 0)
             .put("previewAutoExposure","Camera2 ISP AE + optional GPU input metering")
             .put("previewEffect",snapshot?.let {JSONObject(it.effectMetadata)} ?: JSONObject(previewMetadata))
+            .put("captureEv",captureEv.toDouble())
             .put("finalAutoExposure","Spektrafilm auto exposure on").put("recipe",recipe.json()).put("recipeHash",recipe.hash)
             .put("grainSeed",grainSeed)
             .put("engineIdentity",JSONObject(context.assets.open("preview/engine.json").bufferedReader().use { it.readText() }))
@@ -52,7 +54,7 @@ class PairCaptureStore(private val context: Context) {
             require(frame.image.format==ImageFormat.RAW_SENSOR) { tr(Texts.string.this_session_did_not_provide_raw_for_comparison) }
             frame.use {
                 val rawResult=runCatching { timing.stage("rawMetadata") { RawMetadata.frame(frame) } }
-                val description=rawResult.mapCatching { DngRawFile.description(it,frame.rotation,JSONObject()
+                val description=rawResult.mapCatching { DngRawFile.description(it,frame.rotation,JSONObject().put("captureEv",captureEv.toDouble())
                     .put("whiteBalance",whiteBalance(frame)).put("recipe",recipe.json()).put("grainSeed",grainSeed).put("captureId",id).put("framing",framing?.json() ?: JSONObject.NULL)
                     .put("rawEngineIdentity",JSONObject(context.assets.open("raw-vulkan/engine.json").bufferedReader().use { it.readText() }))) }
                 report.put("rawStorage",DngRawFile.FORMAT)
@@ -88,6 +90,7 @@ class PairCaptureStore(private val context: Context) {
                     val loaded=timing.stage("testDngRead") {DngRawFile.read(dngFile)}
                     val reread=timing.stage("testDngDevelop") {VulkanRawDeveloper(RawLimits.MAX_PIXELS).developProPhoto(loaded.frame,loaded.rotation,selected.crop)}
                     require(loaded.rotation==frame.rotation && loaded.record.getLong("grainSeed")==grainSeed)
+                    require(loaded.record.getDouble("captureEv").toFloat()==captureEv)
                     require(loaded.record.getJSONObject("recipe").toString()==recipe.json().toString())
                     require(reread.width==linear.width && reread.height==linear.height)
                     var maximum=0.0;var squares=0.0
@@ -104,7 +107,7 @@ class PairCaptureStore(private val context: Context) {
                 val assets=timing.stage("assetVerify") {prepareFilmAssets(context)}
                 val rgba=timing.stage("outputAllocate") { FilmOutput.buffer(w,h) }
                 val details=timing.stage("nativeCall") { JSONObject(FilmEngine.render(assets.path,w,h,recipe,
-                    SystemClock.elapsedRealtimeNanos(),grainSeed,rgba,linear.cpuPixels,linear.gpuImage)) }
+                    SystemClock.elapsedRealtimeNanos(),grainSeed,rgba,linear.cpuPixels,linear.gpuImage,captureEv=captureEv)) }
                 check(!details.getBoolean("cancelled"))
                 val encoding=timing.stage("photoEncode") { PhotoOutput.write(rgba,w,h,File(dir,"final.jpg"),selected) }
                 report.put("output",PhotoOutput.metadata(File(dir,"final.jpg"),encoding))
