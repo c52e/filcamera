@@ -121,7 +121,9 @@
     <string name="the_selected_originals_and_all_developed_versions_in_the_app_will">"將刪除所選照片在 App 內的原片和全部成片版本，無法撤銷。系統相簿副本保留。"</string>
     <string name="confirm_delete">"確認刪除"</string>
     <string name="value_raw_film_camera">"%1$s · RAW 底片相機"</string>
-    <string name="original_storage_notice">"成片儲存在系統相簿。原片保存在 App 內，解除安裝前請先匯出。"</string>
+    <string name="auto_save_to_gallery">"自動儲存成片到系統相簿"</string>
+    <string name="original_storage_notice">"成片自動儲存到系統相簿。原片保留在 App 內，解除安裝前請先匯出。"</string>
+    <string name="app_only_storage_notice">"原片和成片僅儲存在 App 內，可在照片庫中手動儲存到系統相簿。解除安裝前請先匯出。"</string>
     <string name="open_photo_library">"開啟照片庫"</string>
     <string name="open_source_licenses_and_attribution">"開源授權與資料歸屬"</string>
     <string name="developer_options">"開發者選項"</string>
@@ -195,6 +197,12 @@
     <string name="operation_failed">"操作失敗"</string>
     <string name="original_exported">"原片已匯出"</string>
     <string name="saved_to_system_gallery">"已儲存至系統相簿"</string>
+    <string name="save_latest_to_gallery">"儲存最新成片到系統相簿"</string>
+    <string name="saving_photos">"正在儲存 %1$d / %2$d"</string>
+    <string name="batch_gallery_saved">"已儲存 %1$d 張到系統相簿"</string>
+    <string name="batch_gallery_existing">"%1$d 張已在系統相簿中"</string>
+    <string name="batch_gallery_undeveloped">"%1$d 張尚無成片，已略過"</string>
+    <string name="batch_gallery_failed">"%1$d 張儲存失敗，請重試"</string>
     <string name="deleted_value_photos">"已刪除 %1$s 張照片"</string>
     <string name="value_could_not_be_deleted_please_retry">"，%1$s 張刪除失敗，請重試"</string>
     <string name="system_gallery_copies_retained">"；系統相簿副本保留"</string>

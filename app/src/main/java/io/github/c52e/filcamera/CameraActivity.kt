@@ -22,6 +22,7 @@ import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.*
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
@@ -41,6 +42,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -53,6 +55,7 @@ import androidx.core.content.FileProvider
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.repeatOnLifecycle
+import androidx.lifecycle.withResumed
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import kotlinx.coroutines.Dispatchers
@@ -122,6 +125,13 @@ class CameraActivity: ComponentActivity() {
     BackHandler(page!="camera" || panel.isNotEmpty()) {if(batchDelete) batchDelete=false else if(selectedPhotos.isNotEmpty()) selectedPhotos=arrayListOf() else if(panel.isNotEmpty()) panel="" else back()}
     LaunchedEffect(page,photo?.id) {if(page=="edit" && photo!=null && !model.editor.isOpen) model.edit(photo,version,{page=="edit" && selectedId==photo.id}) {}}
     val owner=LocalLifecycleOwner.current
+    LaunchedEffect(owner,ui.galleryFailedIds) {
+        val failedIds=ui.galleryFailedIds ?: return@LaunchedEffect
+        owner.lifecycle.withResumed {
+            if(page=="library" && selectedPhotos.isNotEmpty()) selectedPhotos=ArrayList(failedIds)
+            model.consumeGalleryResult()
+        }
+    }
     DisposableEffect(owner) {
         val observer=LifecycleEventObserver {_,event->LocalDiagnostics.event("APP.lifecycle",event.name);if(event==Lifecycle.Event.ON_RESUME) {
             permission=context.checkSelfPermission(Manifest.permission.CAMERA)==PackageManager.PERMISSION_GRANTED
@@ -138,7 +148,7 @@ class CameraActivity: ComponentActivity() {
         onDispose {owner.lifecycle.removeObserver(observer)}
     }
     LaunchedEffect(Unit) {if(!permission && !asked) {asked=true;prefs.edit().putBoolean("cameraAsked",true).apply();permissionRequest.launch(Manifest.permission.CAMERA)}}
-    fun saveCopy() {model.editor.save {result,error->if(result!=null) {versionId=result.id;model.refresh();model.editor.close();page="photo"};model.message(error.orEmpty())}}
+    fun saveCopy() {model.saveCopy {result,error->if(result!=null) {versionId=result.id;model.refresh();model.editor.close();page="photo"};model.message(error.orEmpty())}}
     val accessibility=LocalAccessibilityManager.current
     LaunchedEffect(ui.messageId,ui.message,ui.messagePersistent,owner,accessibility) {
         if(ui.message.isNotBlank() && !ui.messagePersistent) owner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
@@ -174,7 +184,7 @@ class CameraActivity: ComponentActivity() {
         Column(Modifier.fillMaxSize()) {
             if(page=="camera") {
                 CameraScreen(model,camera,ui.recipe,ui.photos.firstOrNull()?.displayFile,permission,previewEpoch,landscape,panel,
-                    openPanel={panel=it},openLibrary={page="library"},capture={model.camera.capture(model.captureOrientation.displayDegreesForCapture(rotation(context)))},
+                    openPanel={panel=it},openLibrary={page="library"},capture={model.capture(model.captureOrientation.displayDegreesForCapture(rotation(context)))},
                     requestPermission={permissionRequest.launch(Manifest.permission.CAMERA)},retry={previewEpoch++},notice={notice()})
             } else {
                 if(page!="edit") Row(Modifier.fillMaxWidth().padding(horizontal=8.dp),verticalAlignment=Alignment.CenterVertically) {
@@ -183,6 +193,9 @@ class CameraActivity: ComponentActivity() {
                     if(page=="library") {
                         if(selectedPhotos.isNotEmpty()) {
                             CameraIconButton(CameraIcons.SelectAll,tr(Texts.string.select_all),!ui.working) {selectedPhotos=ArrayList(ui.photos.map {it.id})}
+                            CameraIconButton(CameraIcons.SaveToGallery,tr(Texts.string.save_latest_to_gallery),!ui.working) {
+                                model.publishPhotos(selectedPhotos.toSet())
+                            }
                             CameraIconButton(CameraIcons.Delete,tr(Texts.string.delete),!ui.working) {batchDelete=true}
                         } else TextButton(onClick={importPhotos.launch(arrayOf("image/*"))},enabled=!ui.working) {Text(tr(Texts.string.import_photos))}
                     }
@@ -224,7 +237,7 @@ class CameraActivity: ComponentActivity() {
         }
         if(ui.working) Column(Modifier.fillMaxWidth().align(Alignment.TopCenter)) {
             LinearProgressIndicator(Modifier.fillMaxWidth())
-            if(ui.importTotal>0) Text(tr(Texts.string.importing_photos,ui.importCurrent,ui.importTotal),
+            if(ui.progressText.isNotEmpty()) Text(ui.progressText,
                 Modifier.background(MaterialTheme.colorScheme.surface).padding(horizontal=12.dp,vertical=4.dp),fontSize=13.sp)
         }
         // An overlay never participates in measuring the photo, grid or controls.
@@ -241,8 +254,16 @@ class CameraActivity: ComponentActivity() {
         Column(Modifier.fillMaxWidth().then(if(landscape && page=="camera") Modifier.fillMaxHeight() else Modifier.heightIn(max=(LocalConfiguration.current.screenHeightDp*.8f).dp)).verticalScroll(rememberScrollState()).padding(horizontal=20.dp).padding(bottom=28.dp)) {
             when(panel) {
                 "settings"->{
+                    val autoSaveToGallery by model.preferences.autoSaveToGallery.collectAsState()
                     Text("FILCamera",fontSize=26.sp,fontWeight=FontWeight.Bold);Text(tr(Texts.string.value_raw_film_camera, BuildConfig.VERSION_NAME),color=Muted)
-                    Spacer(Modifier.height(20.dp));Text(tr(Texts.string.original_storage_notice),color=Muted)
+                    Spacer(Modifier.height(20.dp))
+                    Row(Modifier.fillMaxWidth().heightIn(min=48.dp).toggleable(
+                        value=autoSaveToGallery,role=Role.Switch,onValueChange=model.preferences::setAutoSaveToGallery
+                    ),verticalAlignment=Alignment.CenterVertically) {
+                        Text(tr(Texts.string.auto_save_to_gallery),Modifier.weight(1f).padding(end=12.dp))
+                        Switch(checked=autoSaveToGallery,onCheckedChange=null)
+                    }
+                    Text(tr(if(autoSaveToGallery) Texts.string.original_storage_notice else Texts.string.app_only_storage_notice),color=Muted)
                     TextButton(onClick={page="library";panel=""}) {Text(tr(Texts.string.open_photo_library))}
                     TextButton(onClick={panel="license"}) {Text(tr(Texts.string.open_source_licenses_and_attribution))}
                     TextButton(onClick={panel="diagnostics"}) {Text(tr(Texts.string.diagnostic_details))}

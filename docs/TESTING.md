@@ -12,8 +12,13 @@ viewfinder controls, capture and darkroom copy saving. Run with an authorized co
 sh ./gradlew :app:connectedDebugAndroidTest
 ```
 
-The capture/edit acceptance test requires camera permission and adds a new photo and
-a developed copy. It restores the application language and orientation after testing.
+The capture/edit acceptance test requires camera permission and adds one photo and
+two darkroom copies. With automatic gallery saving off, batch saving still works
+and repeating the batch reuses the gallery copy. The test saves a darkroom copy
+with each setting and checks that only the enabled save adds a gallery copy.
+The preview pause test changes the setting during processing and checks that
+the capture uses the value from shutter time. Both tests
+restore the gallery setting. The capture/edit test also restores language and orientation.
 
 For native changes, compare pre-JPEG encoded sRGB to a qualified reference: RMS ≤1,
 p99 ≤3 and max ≤16 in 8-bit code units. Test spatial energy/radius, flat fields and

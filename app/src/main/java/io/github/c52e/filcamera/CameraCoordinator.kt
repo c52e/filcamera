@@ -58,7 +58,7 @@ class CameraCoordinator(private val context: Context,private val repository: Pho
     @Volatile var comparison=false
     private val lock=Any()
     private val previewResults=LinkedHashMap<Long,android.hardware.camera2.CaptureResult>()
-    private data class Shot(val id: String,val recipe: FilmRecipe,val timing: CaptureTiming,val metadata: String,val snapshot: PreviewSnapshot?,val framing: CaptureFraming?)
+    private data class Shot(val id: String,val recipe: FilmRecipe,val timing: CaptureTiming,val metadata: String,val snapshot: PreviewSnapshot?,val framing: CaptureFraming?,val autoSaveToGallery: Boolean)
     private var shot: Shot?=null
     @Volatile private var saving=false
     private fun update(block: (State)->State) {main.post {mutable.value=block(mutable.value)}}
@@ -84,8 +84,14 @@ class CameraCoordinator(private val context: Context,private val repository: Pho
                 try {
                     val dir=PairCaptureStore(context).finish(item.id,item.snapshot,matchedPreview,frame,item.recipe,item.timing,item.metadata,item.framing)
                     val photo=item.timing.stage("catalogUpdate") {repository.scan().first {it.id==dir.name}}
-                    val warning=try {item.timing.stage("albumSave") {repository.publish(photo,checkNotNull(photo.latest))};null} catch(e: Exception) {LocalDiagnostics.failure("SAVE-002","gallery-save",tr(Texts.string.photo_retained_gallery_save_failed_retry_from_the_photo_page),e)}
-                    val delivered=JSONObject(photo.record.readText()).put("deliveryTiming",item.timing.json()).put("albumStatus",warning ?: "saved")
+                    val warning=if(!item.autoSaveToGallery) null else try {
+                        item.timing.stage("albumSave") {repository.publish(photo,checkNotNull(photo.latest))}
+                        null
+                    } catch(e: Exception) {
+                        LocalDiagnostics.failure("SAVE-002","gallery-save",tr(Texts.string.photo_retained_gallery_save_failed_retry_from_the_photo_page),e)
+                    }
+                    val albumStatus=if(item.autoSaveToGallery) warning ?: "saved" else "skipped"
+                    val delivered=JSONObject(photo.record.readText()).put("deliveryTiming",item.timing.json()).put("albumStatus",albumStatus)
                     PhotoRepository.atomic(photo.record,delivered)
                     update {it.copy(completed=dir.name,message=warning ?: tr(Texts.string.saved_1f_s).format(item.timing.json().getDouble("totalMs")/1000))}
                 } catch(e: Exception) {
@@ -272,7 +278,7 @@ class CameraCoordinator(private val context: Context,private val repository: Pho
             catch(e: Exception) {finish(if(current()) LocalDiagnostics.failure("GPU-004","lut-build",tr(Texts.string.preview_not_updated_keeping_current_view_value, e.message),e) else null)}
         }
     }
-    fun capture(rotation: Int) {
+    fun capture(rotation: Int,autoSaveToGallery: Boolean) {
         val s=mutable.value;if(!active || !s.ready || s.switching || s.busy || s.updating || s.framingPending || s.whiteBalance.pending) return
         if(android.os.StatFs(context.filesDir.path).availableBytes<300L*1024*1024) {mutable.value=s.copy(message=LocalDiagnostics.failure("SAVE-003","storage-check",tr(Texts.string.low_storage_keep_at_least_300_mb_free)));return}
         val frozen=recipe;mutable.value=s.copy(busy=true,ready=false,message=tr(Texts.string.capturing))
@@ -281,7 +287,7 @@ class CameraCoordinator(private val context: Context,private val repository: Pho
         val id="pair_"+UUID.randomUUID()
         fun submit(snapshot: PreviewSnapshot?,metadata: String) {
             if(!active) {update {it.copy(busy=false)};return}
-            synchronized(lock) {shot=Shot(id,frozen,timing,metadata,snapshot,s.framing)}
+            synchronized(lock) {shot=Shot(id,frozen,timing,metadata,snapshot,s.framing,autoSaveToGallery)}
             if(snapshot!=null) FilmWorker.execute {runCatching {PairCaptureStore(context).preview(id,snapshot)}}
             controller.capture(CaptureRecipe(),rotation)
         }

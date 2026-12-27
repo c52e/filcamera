@@ -45,8 +45,12 @@ class JpegImportTest {
             assertEquals(preview.recipe.hash,preview.resultHash)
             val finished=CountDownLatch(1)
             var version: PhotoRepository.Version?=null
-            instrumentation.runOnMainSync {editing.save {saved,_->version=saved;finished.countDown()}}
+            var warning: String?=null
+            instrumentation.runOnMainSync {editing.save(autoSaveToGallery=true) {saved,error->
+                version=saved;warning=error;finished.countDown()
+            }}
             assertTrue("Save did not finish",finished.await(30,TimeUnit.SECONDS))
+            assertTrue(warning.orEmpty().contains("SAVE-002"))
             val record=JSONObject(checkNotNull(version).record.readText())
             assertEquals("final",record.getString("renderQuality"))
             assertEquals("jpeg",record.getJSONObject("input").getString("kind"))

@@ -232,7 +232,11 @@ class PhotoRepository(private val context: Context) {
             return Version(id,image,record)
         } catch(e: Exception) {image.delete();record.delete();throw e} finally {pending.delete()}
     }
-    fun publish(photo: Photo,version: Version): Uri {
+    internal data class Publication(val uri: Uri,val created: Boolean)
+
+    fun publish(photo: Photo,version: Version): Uri = publishVersion(photo,version).uri
+
+    internal fun publishVersion(photo: Photo,version: Version): Publication {
         check(!failPublish) {tr(Texts.string.test_gallery_write_failed)}
         val resolver=context.contentResolver;val saved=json(album) ?: JSONObject()
         saved.optString(version.id).takeIf {it.isNotBlank()}?.let {text->
@@ -240,13 +244,13 @@ class PhotoRepository(private val context: Context) {
             val pending=resolver.query(uri,arrayOf(MediaStore.Images.Media.IS_PENDING),null,null,null)?.use {cursor->
                 if(cursor.moveToFirst()) cursor.getInt(0)!=0 else null
             }
-            if(pending==false && runCatching {resolver.openFileDescriptor(uri,"r")?.use {true} ?: false}.getOrDefault(false)) return uri
+            if(pending==false && runCatching {resolver.openFileDescriptor(uri,"r")?.use {true} ?: false}.getOrDefault(false)) return Publication(uri,false)
             if(pending==true) resolver.delete(uri,null,null)
         }
         val legacyName="FILCamera_${version.id}.jpg"
         // The UUID name also identifies an interrupted write before its URI was recorded.
         galleryEntry(legacyName)?.let {(uri,pending)->
-            if(!pending) {saved.put(version.id,uri.toString());atomic(album,saved);return uri}
+            if(!pending) {saved.put(version.id,uri.toString());atomic(album,saved);return Publication(uri,false)}
             resolver.delete(uri,null,null)
         }
         val stems=exportStems(saved)
@@ -271,7 +275,7 @@ class PhotoRepository(private val context: Context) {
             }
             check(resolver.update(uri,published,null,null)==1)
         } catch(e: Exception) {resolver.delete(uri,null,null);throw e}
-        return uri
+        return Publication(uri,true)
     }
 
     private fun galleryEntry(name: String): Pair<Uri,Boolean>? {

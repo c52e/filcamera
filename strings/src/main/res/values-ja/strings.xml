@@ -121,7 +121,9 @@
     <string name="the_selected_originals_and_all_developed_versions_in_the_app_will">"選択した写真のオリジナルと、アプリ内のすべての現像済みバージョンを完全に削除します。システムのギャラリーにあるコピーは残ります。"</string>
     <string name="confirm_delete">"削除する"</string>
     <string name="value_raw_film_camera">"%1$s · RAW フィルムカメラ"</string>
-    <string name="original_storage_notice">"現像済みの写真はシステムのギャラリーに保存されます。オリジナルはアプリ内に保存されます。アンインストール前に書き出してください。"</string>
+    <string name="auto_save_to_gallery">"現像済みの写真をシステムのギャラリーに自動保存"</string>
+    <string name="original_storage_notice">"現像済みの写真はシステムのギャラリーに自動保存されます。オリジナルはアプリ内に保存されます。アンインストール前に書き出してください。"</string>
+    <string name="app_only_storage_notice">"オリジナルと現像済みの写真はアプリ内にのみ保存されます。現像済みの写真はライブラリからシステムのギャラリーに手動で保存できます。アンインストール前に写真を書き出してください。"</string>
     <string name="open_photo_library">"ライブラリを開く"</string>
     <string name="open_source_licenses_and_attribution">"オープンソースライセンスと帰属表示"</string>
     <string name="developer_options">"開発者向けオプション"</string>
@@ -195,6 +197,12 @@
     <string name="operation_failed">"操作に失敗しました"</string>
     <string name="original_exported">"オリジナルを書き出しました"</string>
     <string name="saved_to_system_gallery">"システムのギャラリーに保存しました"</string>
+    <string name="save_latest_to_gallery">"最新の現像済み写真をシステムのギャラリーに保存"</string>
+    <string name="saving_photos">"保存中 %1$d / %2$d"</string>
+    <string name="batch_gallery_saved">"システムのギャラリーに %1$d 枚保存しました"</string>
+    <string name="batch_gallery_existing">"%1$d 枚はギャラリーに保存済みです"</string>
+    <string name="batch_gallery_undeveloped">"未現像の写真 %1$d 枚をスキップしました"</string>
+    <string name="batch_gallery_failed">"%1$d 枚を保存できませんでした。もう一度お試しください。"</string>
     <string name="deleted_value_photos">"%1$s 枚の写真を削除しました"</string>
     <string name="value_could_not_be_deleted_please_retry">"。%1$s 枚を削除できませんでした。再試行してください"</string>
     <string name="system_gallery_copies_retained">"。システムのギャラリーにあるコピーは保持されています"</string>

@@ -121,7 +121,9 @@
     <string name="the_selected_originals_and_all_developed_versions_in_the_app_will">"The selected originals and all developed versions in the app will be permanently deleted. System gallery copies will remain."</string>
     <string name="confirm_delete">"Confirm delete"</string>
     <string name="value_raw_film_camera">"%1$s · RAW film camera"</string>
-    <string name="original_storage_notice">"Developed photos are saved to the system gallery. Originals stay in the app. Export them before uninstalling."</string>
+    <string name="auto_save_to_gallery">"Auto-save developed photos to system gallery"</string>
+    <string name="original_storage_notice">"Developed photos are automatically saved to the system gallery. Originals stay in the app. Export them before uninstalling."</string>
+    <string name="app_only_storage_notice">"Originals and developed photos stay in the app only. You can manually save developed photos to the system gallery from the photo library. Export your photos before uninstalling."</string>
     <string name="open_photo_library">"Open photo library"</string>
     <string name="open_source_licenses_and_attribution">"Open-source licenses and attribution"</string>
     <string name="developer_options">"Developer options"</string>
@@ -195,6 +197,12 @@
     <string name="operation_failed">"Operation failed"</string>
     <string name="original_exported">"Original exported"</string>
     <string name="saved_to_system_gallery">"Saved to system gallery"</string>
+    <string name="save_latest_to_gallery">"Save latest versions to system gallery"</string>
+    <string name="saving_photos">"Saving %1$d / %2$d"</string>
+    <string name="batch_gallery_saved">"Saved to system gallery: %1$d"</string>
+    <string name="batch_gallery_existing">"Already in gallery: %1$d"</string>
+    <string name="batch_gallery_undeveloped">"Skipped without a developed version: %1$d"</string>
+    <string name="batch_gallery_failed">"Failed to save: %1$d. Please retry."</string>
     <string name="deleted_value_photos">"Deleted %1$s photos"</string>
     <string name="value_could_not_be_deleted_please_retry">"; %1$s could not be deleted. Please retry"</string>
     <string name="system_gallery_copies_retained">"; system gallery copies retained"</string>

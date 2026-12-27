@@ -38,8 +38,9 @@ replacement is uploaded; without one, the view uses ISP output.
 
 The original DNG, frozen recipe/seed/framing/white-balance metadata and final image
 are the persistent truth. Darkroom renders a smaller temporary preview; Save copy
-recomputes the final resolution and publishes a separate version. App deletion does
-not delete independently saved system gallery copies.
+recomputes the final resolution and stores a separate version in the app. Capture
+and Save copy read the same gallery preference when requested. Manual gallery
+saves bypass this preference. Deleting a photo in the app leaves gallery copies intact.
 
 `strings` owns Android localization. Its application-context resources follow the
 system locale on UI and worker threads. English is the fallback; Simplified Chinese

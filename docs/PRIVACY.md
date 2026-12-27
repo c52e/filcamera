@@ -5,10 +5,13 @@ analytics or account SDK is included. Camera permission is used for capture; sys
 file pickers grant access to imported/exported DNGs. Sharing grants temporary read
 access to the selected file through FileProvider. App backup is disabled.
 
-Original DNGs and metadata live in app-private storage. JPGs explicitly produced by
-capture / Save copy are copied to `Pictures/FILCamera`. Exports and shares leave the
-app sandbox at the user's request. System gallery copies remain after deleting an
-in-app photo. Uninstalling removes private originals; export them first.
+Original DNGs, developed JPGs and metadata live in app-private storage. By default,
+captures and darkroom copies also save a JPG to `Pictures/FILCamera`. Turning off
+automatic gallery saving in Settings keeps new versions in the app. You can still
+save individual or selected photos to the system gallery manually.
+Exports and shares leave the app sandbox at the user's request.
+System gallery copies remain after deleting an in-app photo.
+Uninstalling removes private photos. Export any photos you want to keep first.
 
 FILCamera processes photos and their metadata on your device. Newly generated JPGs
 may contain EXIF information such as capture date and time, time zone offset,

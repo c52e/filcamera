@@ -36,6 +36,7 @@ internal object CameraIcons {
     val Close=line("Close","M6 6 L18 18 M18 6 L6 18")
     val Delete=line("Delete","M3 6 L21 6 M9 6 L9 3 L15 3 L15 6 M5 6 L6 21 L18 21 L19 6 M10 10 L10 17 M14 10 L14 17")
     val SelectAll=line("SelectAll","M3 16 L3 3 L16 3 M7 7 L21 7 L21 21 L7 21 Z M10 14 L13 17 L18 11")
+    val SaveToGallery=line("SaveToGallery","M12 3 L12 15 M7 10 L12 15 L17 10 M4 15 L4 20 L20 20 L20 15")
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
