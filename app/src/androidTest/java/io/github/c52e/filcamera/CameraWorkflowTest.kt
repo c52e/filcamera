@@ -131,7 +131,7 @@ class CameraWorkflowTest {
                 ui.waitUntil(15000) {model.state.value.let {!it.working && it.messageId!=previousMessage}}
                 assertEquals(tr(expected,1),model.state.value.message)
                 save.assertDoesNotExist()
-                assertNull(model.state.value.galleryFailedIds)
+                assertNull(model.state.value.batchFailedIds)
                 model.dismissMessage(model.state.value.messageId)
                 ui.waitForIdle()
             }

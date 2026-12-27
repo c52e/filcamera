@@ -20,6 +20,12 @@ The preview pause test changes the setting during processing and checks that
 the capture uses the value from shutter time. Both tests
 restore the gallery setting. The capture/edit test also restores language and orientation.
 
+For batch original export, select a capture with edits and undeveloped imports.
+Cancel the folder picker and verify the selection remains. Export twice to the
+same folder and compare file hashes with the originals. Check that existing files
+remain intact and each run adds one file per selection. With a full destination,
+check that failed and unattempted items remain selected for retry.
+
 For native changes, compare pre-JPEG encoded sRGB to a qualified reference: RMS ≤1,
 p99 ≤3 and max ≤16 in 8-bit code units. Test spatial energy/radius, flat fields and
 fixed-seed grain statistics as well; a color-only test does not qualify spatial

@@ -14,9 +14,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import java.io.File
 
 class CameraViewModel(app: Application): AndroidViewModel(app) {
-    data class Ui(val photos: List<PhotoRepository.Photo> = emptyList(),val recipe: FilmRecipe=FilmRecipe(),val message: String="",val working: Boolean=false,
+    data class Ui(val photos: List<PhotoRepository.Photo> = emptyList(),val libraryLoaded: Boolean=false,val recipe: FilmRecipe=FilmRecipe(),val message: String="",val working: Boolean=false,
         val messagePersistent: Boolean=true,val messageId: Long=0,val progressText: String="",
-        val galleryFailedIds: List<String>?=null)
+        val batchFailedIds: List<String>?=null)
     private val loaded=runCatching {FilmRecipe.load(app)}
     private val mutable=MutableStateFlow(Ui(recipe=loaded.getOrDefault(FilmRecipe()),message=loaded.exceptionOrNull()?.let {LocalDiagnostics.failure("APP-002","restore-recipe",tr(Texts.string.could_not_restore_the_last_recipe_using_defaults_value, it.message),it)}.orEmpty()))
     val state=mutable.asStateFlow()
@@ -30,7 +30,7 @@ class CameraViewModel(app: Application): AndroidViewModel(app) {
     fun capture(rotation: Int)=camera.capture(rotation,preferences.autoSaveToGallery.value)
     fun saveCopy(done: (PhotoRepository.Version?,String?)->Unit)=editor.save(preferences.autoSaveToGallery.value,done)
     fun recipe(value: FilmRecipe) {value.save(getApplication());mutable.value=mutable.value.copy(recipe=value);camera.changeRecipe(value)}
-    fun refresh() {FilmWorker.execute {try {val photos=repository.scan();main.post {mutable.value=mutable.value.copy(photos=photos)}} catch(e: Exception) {message(LocalDiagnostics.failure("LIB-001","library-scan",e.message ?: tr(Texts.string.could_not_read_library),e))}}}
+    fun refresh() {FilmWorker.execute {try {val photos=repository.scan();main.post {mutable.value=mutable.value.copy(photos=photos,libraryLoaded=true)}} catch(e: Exception) {message(LocalDiagnostics.failure("LIB-001","library-scan",e.message ?: tr(Texts.string.could_not_read_library),e))}}}
     fun message(value: String,persistent: Boolean=true) {main.post {
         mutable.value=mutable.value.copy(message=value,messagePersistent=persistent,messageId=mutable.value.messageId+1)
     }}
@@ -75,6 +75,25 @@ class CameraViewModel(app: Application): AndroidViewModel(app) {
     }
     fun export(photo: PhotoRepository.Photo,uri: Uri,suggestedName: String)=work("export-original","IO-002") {repository.exportOriginal(photo,uri,suggestedName);tr(Texts.string.original_exported)}
     fun publish(photo: PhotoRepository.Photo,version: PhotoRepository.Version)=work("publish-gallery","SAVE-002") {repository.publish(photo,version);tr(Texts.string.saved_to_system_gallery)}
+    fun exportOriginals(ids: Set<String>,tree: Uri) {
+        if(ids.isEmpty()) return
+        var hasFailures=false
+        work("export-originals","IO-002",persistentResult={hasFailures}) {
+            val library=mutable.value
+            val photos=(if(library.libraryLoaded) library.photos else repository.scan()).filter {it.id in ids}
+            check(photos.size==ids.size) {tr(Texts.string.photo_removed)}
+            val result=repository.exportOriginals(photos,tree,
+                progress={current,total->progress(Texts.string.exporting_originals,current,total)},
+                onFailure={e->LocalDiagnostics.failure("IO-002","export-original",tr(Texts.string.operation_failed),e)})
+            hasFailures=result.failedIds.isNotEmpty()
+            finishBatch(result.failedIds)
+            buildString {
+                append(tr(Texts.string.originals_exported,photos.size-result.failedIds.size))
+                if(hasFailures) append("\n"+tr(Texts.string.originals_not_exported,result.failedIds.size))
+                if(result.storageFull) append("\n"+tr(Texts.string.not_enough_storage_free_up_space_first))
+            }
+        }
+    }
     fun publishPhotos(ids: Set<String>) {
         val photos=mutable.value.photos.filter {it.id in ids}
         if(photos.isEmpty()) return
@@ -85,8 +104,7 @@ class CameraViewModel(app: Application): AndroidViewModel(app) {
                 onFailure={e->LocalDiagnostics.failure("SAVE-002","gallery-save",tr(Texts.string.operation_failed),e)}
             ) {photo,version->repository.publishVersion(photo,version).created}
             hasFailures=result.failedIds.isNotEmpty()
-            // An empty list clears the selection. Null means the UI has consumed the result.
-            main.post {mutable.value=mutable.value.copy(galleryFailedIds=result.failedIds)}
+            finishBatch(result.failedIds)
             listOfNotNull(
                 if(result.saved>0) tr(Texts.string.batch_gallery_saved,result.saved) else null,
                 if(result.existing>0) tr(Texts.string.batch_gallery_existing,result.existing) else null,
@@ -95,8 +113,12 @@ class CameraViewModel(app: Application): AndroidViewModel(app) {
             ).joinToString("\n")
         }
     }
-    fun consumeGalleryResult() {
-        mutable.value=mutable.value.copy(galleryFailedIds=null)
+    // An empty list clears the selection. Null means the UI has consumed the result.
+    private fun finishBatch(failedIds: List<String>) {
+        main.post {mutable.value=mutable.value.copy(batchFailedIds=failedIds)}
+    }
+    fun consumeBatchResult() {
+        mutable.value=mutable.value.copy(batchFailedIds=null)
     }
     fun delete(photo: PhotoRepository.Photo,version: PhotoRepository.Version?)=work("delete","LIB-002") {
         if(version==null) repository.deletePhoto(photo) else repository.deleteVersion(photo,version)

@@ -196,6 +196,10 @@
     <string name="could_not_read_library">"ライブラリを読み込めませんでした"</string>
     <string name="operation_failed">"操作に失敗しました"</string>
     <string name="original_exported">"オリジナルを書き出しました"</string>
+    <string name="export_originals">"オリジナルをまとめて書き出す"</string>
+    <string name="exporting_originals">"オリジナルを書き出し中 %1$d / %2$d"</string>
+    <string name="originals_exported">"オリジナルを %1$d 枚書き出しました"</string>
+    <string name="originals_not_exported">"未書き出しの写真が %1$d 枚あります。もう一度お試しください。"</string>
     <string name="saved_to_system_gallery">"システムのギャラリーに保存しました"</string>
     <string name="save_latest_to_gallery">"最新の現像済み写真をシステムのギャラリーに保存"</string>
     <string name="saving_photos">"保存中 %1$d / %2$d"</string>

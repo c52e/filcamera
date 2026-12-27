@@ -6,6 +6,7 @@ import io.github.c52e.filcamera.strings.R as Texts
 import android.content.Context
 import android.content.ContentValues
 import android.net.Uri
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import androidx.exifinterface.media.ExifInterface.TAG_DATETIME_ORIGINAL
 import io.github.c52e.filcamera.rawvulkan.DngRawFile
@@ -179,6 +180,34 @@ class PhotoRepository(private val context: Context) {
         if(!stems.has(photo.id) && stem !in reservedStems(stems)) {
             saved.put("exportStems",stems.put(photo.id,stem))
             atomic(album,saved)
+        }
+    }
+    internal fun exportOriginals(photos: List<Photo>,tree: Uri,progress: (Int,Int)->Unit,
+        onFailure: (Exception)->Unit): OriginalExportResult {
+        val resolver=context.contentResolver
+        val id=DocumentsContract.getTreeDocumentId(tree)
+        val parent=DocumentsContract.buildDocumentUriUsingTree(tree,id)
+        val children=DocumentsContract.buildChildDocumentsUriUsingTree(tree,id)
+        val names=sortedSetOf(String.CASE_INSENSITIVE_ORDER)
+        val ids=mutableSetOf<String>()
+        val columns=arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME,DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+        checkNotNull(resolver.query(children,columns,null,null,null)).use {cursor->
+            while(cursor.moveToNext()) {
+                names+=cursor.getString(0)
+                ids+=cursor.getString(1)
+            }
+        }
+        return exportOriginalBatch(photos,progress,onFailure) {photo->
+            val suggested=originalExportName(photo)
+            val name=availableOriginalName(suggested,names)
+            val uri=checkNotNull(DocumentsContract.createDocument(resolver,parent,photo.mime,name))
+            // Never overwrite or clean up a document that was already present.
+            check(ids.add(DocumentsContract.getDocumentId(uri)))
+            names+=name
+            try {exportOriginal(photo,uri,suggested)} catch(e: Exception) {
+                runCatching {DocumentsContract.deleteDocument(resolver,uri)}
+                throw e
+            }
         }
     }
     fun originalExportName(photo: Photo): String {

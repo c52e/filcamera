@@ -95,8 +95,12 @@ class CameraActivity: ComponentActivity() {
     var selectedPhotos by rememberSaveable {mutableStateOf(arrayListOf<String>())}
     var batchDelete by rememberSaveable {mutableStateOf(false)}
     fun togglePhoto(id: String) {selectedPhotos=ArrayList(if(id in selectedPhotos) selectedPhotos-id else selectedPhotos+id)}
-    LaunchedEffect(page,ui.photos) {
-        selectedPhotos=ArrayList(if(page=="library") selectedPhotos.filter {id->ui.photos.any {it.id==id}} else emptyList())
+    LaunchedEffect(page,ui.photos,ui.libraryLoaded) {
+        if(page!="library") selectedPhotos=arrayListOf()
+        else if(ui.libraryLoaded && selectedPhotos.isNotEmpty()) {
+            val available=ui.photos.mapTo(hashSetOf()) {it.id}
+            selectedPhotos=ArrayList(selectedPhotos.filter {it in available})
+        }
     }
     var permission by remember {mutableStateOf(context.checkSelfPermission(Manifest.permission.CAMERA)==PackageManager.PERMISSION_GRANTED)}
     val prefs=remember {context.getSharedPreferences("product",0)}
@@ -113,6 +117,12 @@ class CameraActivity: ComponentActivity() {
         if(photo!=null && uri!=null) model.export(photo,uri,name)
     }
     val importPhotos=rememberLauncherForActivityResult(PhotoImportContract()) {model.import(it)}
+    var pendingExportIds by rememberSaveable {mutableStateOf<List<String>>(emptyList())}
+    val exportDirectory=rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) {tree->
+        val ids=pendingExportIds
+        pendingExportIds=emptyList()
+        if(tree!=null) model.exportOriginals(ids.toSet(),tree)
+    }
     val exportDng=rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("image/x-adobe-dng"),::finishOriginalExport)
     val exportJpeg=rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("image/jpeg"),::finishOriginalExport)
     val exportHeic=rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("image/heic"),::finishOriginalExport)
@@ -125,11 +135,11 @@ class CameraActivity: ComponentActivity() {
     BackHandler(page!="camera" || panel.isNotEmpty()) {if(batchDelete) batchDelete=false else if(selectedPhotos.isNotEmpty()) selectedPhotos=arrayListOf() else if(panel.isNotEmpty()) panel="" else back()}
     LaunchedEffect(page,photo?.id) {if(page=="edit" && photo!=null && !model.editor.isOpen) model.edit(photo,version,{page=="edit" && selectedId==photo.id}) {}}
     val owner=LocalLifecycleOwner.current
-    LaunchedEffect(owner,ui.galleryFailedIds) {
-        val failedIds=ui.galleryFailedIds ?: return@LaunchedEffect
+    LaunchedEffect(owner,ui.batchFailedIds) {
+        val failedIds=ui.batchFailedIds ?: return@LaunchedEffect
         owner.lifecycle.withResumed {
             if(page=="library" && selectedPhotos.isNotEmpty()) selectedPhotos=ArrayList(failedIds)
-            model.consumeGalleryResult()
+            model.consumeBatchResult()
         }
     }
     DisposableEffect(owner) {
@@ -192,11 +202,20 @@ class CameraActivity: ComponentActivity() {
                     Text(if(selectedPhotos.isNotEmpty()) tr(Texts.string.value_selected, selectedPhotos.size) else when(page) {"library"->tr(Texts.string.library);"edit"->tr(Texts.string.darkroom);else->tr(Texts.string.photo)},fontSize=20.sp,fontWeight=FontWeight.Medium,modifier=Modifier.weight(1f))
                     if(page=="library") {
                         if(selectedPhotos.isNotEmpty()) {
-                            CameraIconButton(CameraIcons.SelectAll,tr(Texts.string.select_all),!ui.working) {selectedPhotos=ArrayList(ui.photos.map {it.id})}
-                            CameraIconButton(CameraIcons.SaveToGallery,tr(Texts.string.save_latest_to_gallery),!ui.working) {
+                            @Composable fun selectionAction(icon: androidx.compose.ui.graphics.vector.ImageVector,label: Int,action: ()->Unit) {
+                                Box(Modifier.width(48.dp)) {
+                                    CameraIconButton(icon,tr(label),ui.libraryLoaded && !ui.working && pendingExportIds.isEmpty(),onClick=action)
+                                }
+                            }
+                            selectionAction(CameraIcons.SelectAll,Texts.string.select_all) {selectedPhotos=ArrayList(ui.photos.map {it.id})}
+                            selectionAction(CameraIcons.SaveToGallery,Texts.string.save_latest_to_gallery) {
                                 model.publishPhotos(selectedPhotos.toSet())
                             }
-                            CameraIconButton(CameraIcons.Delete,tr(Texts.string.delete),!ui.working) {batchDelete=true}
+                            selectionAction(CameraIcons.ExportOriginals,Texts.string.export_originals) {
+                                pendingExportIds=selectedPhotos.toList()
+                                exportDirectory.launch(null)
+                            }
+                            selectionAction(CameraIcons.Delete,Texts.string.delete) {batchDelete=true}
                         } else TextButton(onClick={importPhotos.launch(arrayOf("image/*"))},enabled=!ui.working) {Text(tr(Texts.string.import_photos))}
                     }
                 }

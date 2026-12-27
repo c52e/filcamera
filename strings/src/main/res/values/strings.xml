@@ -196,6 +196,10 @@
     <string name="could_not_read_library">"Could not read library"</string>
     <string name="operation_failed">"Operation failed"</string>
     <string name="original_exported">"Original exported"</string>
+    <string name="export_originals">"Export originals"</string>
+    <string name="exporting_originals">"Exporting originals %1$d / %2$d"</string>
+    <string name="originals_exported">"Originals exported: %1$d"</string>
+    <string name="originals_not_exported">"Not exported: %1$d. Please retry."</string>
     <string name="saved_to_system_gallery">"Saved to system gallery"</string>
     <string name="save_latest_to_gallery">"Save latest versions to system gallery"</string>
     <string name="saving_photos">"Saving %1$d / %2$d"</string>

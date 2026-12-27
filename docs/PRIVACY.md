@@ -9,7 +9,9 @@ Original DNGs, developed JPGs and metadata live in app-private storage. By defau
 captures and darkroom copies also save a JPG to `Pictures/FILCamera`. Turning off
 automatic gallery saving in Settings keeps new versions in the app. You can still
 save individual or selected photos to the system gallery manually.
-Exports and shares leave the app sandbox at the user's request.
+Exports and shares leave the app sandbox at the user's request. Batch export
+copies the selected originals, including embedded metadata, to the folder
+you choose. A cloud storage provider may sync that folder.
 System gallery copies remain after deleting an in-app photo.
 Uninstalling removes private photos. Export any photos you want to keep first.
 

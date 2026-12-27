@@ -195,6 +195,10 @@
     <string name="could_not_read_library">"照片库读取失败"</string>
     <string name="operation_failed">"操作失败"</string>
     <string name="original_exported">"原片已导出"</string>
+    <string name="export_originals">"导出原片"</string>
+    <string name="exporting_originals">"正在导出原片 %1$d / %2$d"</string>
+    <string name="originals_exported">"已导出 %1$d 张原片"</string>
+    <string name="originals_not_exported">"%1$d 张原片未导出，请重试"</string>
     <string name="saved_to_system_gallery">"已保存至系统相册"</string>
     <string name="save_latest_to_gallery">"保存最新成片到系统相册"</string>
     <string name="saving_photos">"正在保存 %1$d / %2$d"</string>

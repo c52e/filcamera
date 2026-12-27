@@ -196,6 +196,10 @@
     <string name="could_not_read_library">"照片庫讀取失敗"</string>
     <string name="operation_failed">"操作失敗"</string>
     <string name="original_exported">"原片已匯出"</string>
+    <string name="export_originals">"匯出原片"</string>
+    <string name="exporting_originals">"正在匯出原片 %1$d / %2$d"</string>
+    <string name="originals_exported">"已匯出 %1$d 張原片"</string>
+    <string name="originals_not_exported">"%1$d 張原片未匯出，請重試"</string>
     <string name="saved_to_system_gallery">"已儲存至系統相簿"</string>
     <string name="save_latest_to_gallery">"儲存最新成片到系統相簿"</string>
     <string name="saving_photos">"正在儲存 %1$d / %2$d"</string>
