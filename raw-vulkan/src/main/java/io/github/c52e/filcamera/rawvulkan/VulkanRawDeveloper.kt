@@ -9,6 +9,8 @@ import android.os.SystemClock
 class VulkanRawDeveloper(private val maxPixels: Int=3_000_000,
                          private val reconstructHighlights: Boolean=true): RawDeveloper {
     var diagnostics: Map<String,Any> = emptyMap();private set
+    private val storageBufferRange: Long by lazy { deviceStorageBufferRange() }
+    private val memoryAllocationSize: Long by lazy { deviceMemoryAllocationSize() }
     class FilmInput(val width: Int,val height: Int,private val storage: NativeBuffer?,private var image: Long=0): AutoCloseable {
         private val owner=Thread.currentThread()
         val pixels get()=checkNotNull(storage) { "GPU image requires explicit test readback" }.pixels
@@ -38,8 +40,12 @@ class VulkanRawDeveloper(private val maxPixels: Int=3_000_000,
         require(RawLimits.supports(cw,ch)) { "RAW Vulkan supports at most 60 MP active pixels" }
         val region=crop ?: Crop(0,0,cw,ch)
         require(region.left>=0 && region.top>=0 && region.width>0 && region.height>0 && region.left.toLong()+region.width<=cw && region.top.toLong()+region.height<=ch)
-        val scale=min(1.0,sqrt(maxPixels.toDouble()/(region.width.toLong()*region.height)))
-        val w=max(1,min(maxPixels,floor(region.width*scale).toInt()));val h=max(1,min(maxPixels/w,floor(region.height*scale).toInt()))
+        val plan=RawDeviceBudget.plan(cw,ch,region.width,region.height,maxPixels,storageBufferRange)
+        val w: Int;val h: Int
+        when(plan.mode) {
+            RawDeviceBudget.Mode.UNSUPPORTED->throw IllegalStateException(plan.reason ?: "RAW configuration exceeds the device storage buffer range")
+            else->{w=plan.outputWidth;h=plan.outputHeight}
+        }
         val p=ArrayList<Int>();repeat(53) { p.add(0) }
         p[45]=if(reconstructHighlights) 1 else 0
         p[0]=cw;p[1]=ch;p[2]=w;p[3]=h;p[4]=frame.left;p[5]=frame.top;p[6]=frame.rowStride;p[7]=frame.pixelStride
@@ -90,11 +96,16 @@ class VulkanRawDeveloper(private val maxPixels: Int=3_000_000,
             "imageReadbackBytes" to if(resident) 0L else w.toLong()*h*12,"statisticReadbackBytes" to 8,
             "highlightReconstruction" to if(reconstructHighlights) "opposed-cfa-v1" else "off",
             "highlightGpuMs" to timings[17],"highlightScratchBytes" to timings[18].toLong(),
-            "highlightClipped" to (timings[19]!=0.0))
+            "highlightClipped" to (timings[19]!=0.0),
+            "developMode" to if(plan.mode==RawDeviceBudget.Mode.ONE_TO_ONE) "one-to-one" else "downscaled",
+            "workingPixels" to w.toLong()*h,"deviceStorageBufferRange" to storageBufferRange,
+            "deviceMemoryAllocationSize" to memoryAllocationSize)
         return FilmInput(if(rotation==90 || rotation==270) h else w,if(rotation==90 || rotation==270) w else h,storage,image[0])
         } catch(e: Throwable) {if(image[0]!=0L) dropImage(image[0]);storage?.close();throw e}
     }
     private external fun process(bytes: ByteBuffer,params: IntArray,output: ByteBuffer?,timings: DoubleArray,image: LongArray): String
+    private external fun deviceStorageBufferRange(): Long
+    private external fun deviceMemoryAllocationSize(): Long
     companion object {
         const val ID="vulkan-directional-difference-area-v1"
         init { System.loadLibrary("rawvulkan") }

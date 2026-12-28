@@ -66,6 +66,14 @@ or operation ID in asynchronous callbacks. Call `LocalDiagnostics.failure` befor
 cleanup and pass the original exception rather than just its message. The returned
 text carries screenshot metadata. Keep existing codes stable when translating UI.
 
+RAW development also reports its device-buffer budget in diagnostics: `developMode`
+(`downscaled` or `one-to-one`), `workingPixels`, `deviceStorageBufferRange` and
+`deviceMemoryAllocationSize`. When the device's Vulkan storage-buffer range cannot hold
+the source-resolution intermediates, development falls back to the one-to-one crop
+path. If neither configuration fits, `DEV-001` reports the device range, the
+device-supported maximum pixels and the requested active-area/crop pixel counts; no
+new diagnostic code is introduced.
+
 ## Verification
 
 `DiagnosticsWorkflowTest` checks bounded retention, redaction, exception causes, build

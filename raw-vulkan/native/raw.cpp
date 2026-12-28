@@ -18,6 +18,7 @@ using Clock=std::chrono::steady_clock;
 double ms(Clock::time_point t) { return std::chrono::duration<double,std::milli>(Clock::now()-t).count(); }
 void check(VkResult r,const char* name) { if(r!=VK_SUCCESS) throw std::runtime_error(std::string(name)+": Vulkan result "+std::to_string(r)); }
 void require(bool ok,const char* message) { if(!ok) throw std::runtime_error(message); }
+void require(bool ok,const std::string& message) { if(!ok) throw std::runtime_error(message); }
 struct Buffer { VkBuffer buffer{};VkDeviceMemory memory{};void* mapped{};VkDeviceSize size{}; };
 // Per-call resources have one owner and are released on the calling native worker, including errors.
 struct Session {
@@ -86,7 +87,7 @@ struct Session {
         VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};check(vkCreateFence(device,&fi,nullptr,&fence),"fence");
     }
     void buffer(uint32_t index,VkDeviceSize size) {
-        require(size>0 && size<=properties.limits.maxStorageBufferRange,"RAW storage buffer exceeds device limit");
+        require(size>0 && size<=properties.limits.maxStorageBufferRange,"RAW storage buffer of "+std::to_string(size)+" bytes exceeds the device limit of "+std::to_string(properties.limits.maxStorageBufferRange)+" bytes");
         auto& b=buffers[index];b.size=size;
         VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};bi.size=size;bi.usage=VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_TRANSFER_SRC_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT;bi.sharingMode=VK_SHARING_MODE_EXCLUSIVE;
         check(vkCreateBuffer(device,&bi,nullptr,&b.buffer),"create buffer");
@@ -168,7 +169,10 @@ extern "C" JNIEXPORT jstring JNICALL Java_io_github_c52e_filcamera_rawvulkan_Vul
             }
             return true;
         };
-        const bool fast=(fc_gpu_optimizations()&FC_RAW_BATCH_AND_NATIVE) && identityAxis(p[2],p[10],p[12]) && identityAxis(p[3],p[11],p[13]);
+        const bool identity=identityAxis(p[2],p[10],p[12]) && identityAxis(p[3],p[11],p[13]);
+        const VkDeviceSize range=s.properties.limits.maxStorageBufferRange;
+        const bool fiveStageFits=uint64_t(p[0])*p[1]*12<=range && uint64_t(p[2])*p[1]*12<=range;
+        const bool fast=identity && ((fc_gpu_optimizations()&FC_RAW_BATCH_AND_NATIVE) || !fiveStageFits);
         const bool batch=fc_gpu_optimizations()&FC_RAW_BATCH_AND_NATIVE;
         require(p[45]<=1,"Invalid RAW highlight mode");
         const bool highlights=p[45]!=0;
@@ -179,7 +183,7 @@ extern "C" JNIEXPORT jstring JNICALL Java_io_github_c52e_filcamera_rawvulkan_Vul
             p[50]=(p[0]+s.groupX-1)/s.groupX;p[51]=(p[1]+s.groupY-1)/s.groupY;
             const uint64_t statsWords=uint64_t(p[50])*p[51]*6;
             const uint64_t words=p.size()+2*maskWords+statsWords+3;
-            require(words<=UINT32_MAX && words*4<=s.properties.limits.maxStorageBufferRange,"RAW highlight scratch exceeds device limit");
+            require(words<=UINT32_MAX && words*4<=s.properties.limits.maxStorageBufferRange,"RAW highlight scratch of "+std::to_string(words*4)+" bytes exceeds the device limit of "+std::to_string(s.properties.limits.maxStorageBufferRange)+" bytes");
             p[46]=uint32_t(p.size());p[47]=uint32_t(p.size()+maskWords);
             p[48]=uint32_t(p.size()+2*maskWords);p[49]=uint32_t(p.size()+2*maskWords+statsWords);
             parameterWords=words;times[18]=double((words-originalWords)*4);
@@ -243,6 +247,25 @@ extern "C" JNIEXPORT jstring JNICALL Java_io_github_c52e_filcamera_rawvulkan_Vul
         if(!env->ExceptionCheck()) env->ThrowNew(env->FindClass(fc_gpu_memory_failed()?"java/lang/OutOfMemoryError":"java/lang/IllegalStateException"),e.what());
         return nullptr;
     }
+}
+
+extern "C" JNIEXPORT jlong JNICALL Java_io_github_c52e_filcamera_rawvulkan_VulkanRawDeveloper_deviceStorageBufferRange(JNIEnv* env,jobject) {
+    FcGpuContext* shared=fc_gpu_acquire();
+    if(!shared) {env->ThrowNew(env->FindClass("java/lang/IllegalStateException"),fc_gpu_error());return 0;}
+    const jlong range=static_cast<jlong>(shared->properties.limits.maxStorageBufferRange);
+    fc_gpu_release(shared);
+    return range;
+}
+
+extern "C" JNIEXPORT jlong JNICALL Java_io_github_c52e_filcamera_rawvulkan_VulkanRawDeveloper_deviceMemoryAllocationSize(JNIEnv* env,jobject) {
+    FcGpuContext* shared=fc_gpu_acquire();
+    if(!shared) {env->ThrowNew(env->FindClass("java/lang/IllegalStateException"),fc_gpu_error());return 0;}
+    VkPhysicalDeviceMaintenance3Properties maintenance{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES};
+    VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};properties.pNext=&maintenance;
+    vkGetPhysicalDeviceProperties2(shared->physical,&properties);
+    const jlong size=static_cast<jlong>(maintenance.maxMemoryAllocationSize);
+    fc_gpu_release(shared);
+    return size;
 }
 
 extern "C" JNIEXPORT void JNICALL Java_io_github_c52e_filcamera_rawvulkan_VulkanRawDeveloper_dropImage(JNIEnv* env,jclass,jlong id) {
