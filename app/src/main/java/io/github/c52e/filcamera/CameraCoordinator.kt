@@ -17,7 +17,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONObject
 import java.util.UUID
 
-class CameraCoordinator(private val context: Context,private val repository: PhotoRepository,private val changed: ()->Unit) {
+class CameraCoordinator internal constructor(private val context: Context,private val queue: CaptureQueue,
+    internal val libraryChanged: (List<PhotoRepository.Photo>)->Unit,internal val refreshLibrary: ()->Unit) {
+    private val store=queue.store
     data class FocusMarker(val x: Float,val y: Float,val status: TapFocusStatus)
     private val focusMutable=MutableStateFlow<FocusMarker?>(null)
     val focus=focusMutable.asStateFlow()
@@ -33,7 +35,10 @@ class CameraCoordinator(private val context: Context,private val repository: Pho
     fun clearTapFocus() {
         focusId++;focusMutable.value=null;controller.cancelTapFocus()
     }
-    data class State(val ready: Boolean=false,val busy: Boolean=false,val updating: Boolean=false,val message: String=tr(Texts.string.starting_camera),val info: CameraInfo?=null,val ev: Int=0,val diagnostics: String="",val completed: String="",val stage: String="",val sourceStarts: Int=0,val lutRequests: Int=0,val options: List<FocalOption> = emptyList(),val selectedFocal: String="",val switching: Boolean=false,val targetMm: Double?=null,val framing: CaptureFraming?=null,val framingPending: Boolean=false,val whiteBalance: io.github.c52e.filcamera.camera.WhiteBalanceStatus=io.github.c52e.filcamera.camera.WhiteBalanceStatus(),val processing: Boolean=false)
+    data class State(val ready: Boolean=false,val busy: Boolean=false,val updating: Boolean=false,val message: String=tr(Texts.string.starting_camera),val info: CameraInfo?=null,val ev: Int=0,val diagnostics: String="",val completed: String="",val sourceStarts: Int=0,val lutRequests: Int=0,val options: List<FocalOption> = emptyList(),val selectedFocal: String="",val switching: Boolean=false,val targetMm: Double?=null,val framing: CaptureFraming?=null,val framingPending: Boolean=false,val whiteBalance: io.github.c52e.filcamera.camera.WhiteBalanceStatus=io.github.c52e.filcamera.camera.WhiteBalanceStatus(),val developing: Int=0,val writing: Int=0,val captureErrors: List<String> = emptyList()) {
+        val queueFull get()=developing+writing>=CaptureQueue.LIMIT
+        val canCapture get()=ready && !busy && !queueFull && !updating && !framingPending && !switching && !whiteBalance.pending
+    }
     private var catalog=LensCatalog(context.getSystemService(android.hardware.camera2.CameraManager::class.java))
     private val routeFailures=CameraRouteFailures()
     private fun options()=FocalOptions.create(catalog.entries)
@@ -71,7 +76,8 @@ class CameraCoordinator(private val context: Context,private val repository: Pho
         if(!s.busy && !saving && old.busy) synchronized(lock) {shot=null}
         view?.setProcessingPaused(saving || s.processing)
         mutable.value=old.copy(ready=active && frames && configuredReady,info=s.info,busy=saving || s.busy,
-            processing=saving || s.processing,message=if(saving || s.ready) old.message else s.message)
+            message=if(saving || s.ready) old.message else s.message)
+        if(old.busy && !mutable.value.busy && needsLut) scheduleLut()
     }},{frame->
         val item=synchronized(lock) {shot.also {shot=null}}
         if(item==null) {frame.close();controllerFinished(tr(Texts.string.capture_canceled))}
@@ -79,26 +85,27 @@ class CameraCoordinator(private val context: Context,private val repository: Pho
             val matchedPreview=item.snapshot?.let {snapshot->synchronized(lock) {previewResults[snapshot.timestampNs]}}
             saving=true;item.timing.mark("rawArrived")
             view?.setProcessingPaused(true)
-            FilmWorker.execute {
-                item.timing.mark("finishWorkerStarted")
-                try {
-                    val dir=PairCaptureStore(context).finish(item.id,item.snapshot,matchedPreview,frame,item.recipe,item.timing,item.metadata,item.framing)
-                    val photo=item.timing.stage("catalogUpdate") {repository.scan().first {it.id==dir.name}}
-                    val warning=if(!item.autoSaveToGallery) null else try {
-                        item.timing.stage("albumSave") {repository.publish(photo,checkNotNull(photo.latest))}
-                        null
-                    } catch(e: Exception) {
-                        LocalDiagnostics.failure("SAVE-002","gallery-save",tr(Texts.string.photo_retained_gallery_save_failed_retry_from_the_photo_page),e)
-                    }
-                    val albumStatus=if(item.autoSaveToGallery) warning ?: "saved" else "skipped"
-                    val delivered=JSONObject(photo.record.readText()).put("deliveryTiming",item.timing.json()).put("albumStatus",albumStatus)
-                    PhotoRepository.atomic(photo.record,delivered)
-                    update {it.copy(completed=dir.name,message=warning ?: tr(Texts.string.saved_1f_s).format(item.timing.json().getDouble("totalMs")/1000))}
+            main.post {queue.beginWrite()}
+            FilmWorker.beginCapture(item.id)
+            FilmWorker.write {
+                item.timing.mark("writerStarted")
+                val job=try {
+                    store.save(item.id,item.snapshot,matchedPreview,frame,item.recipe,item.timing,item.metadata,item.framing,item.autoSaveToGallery)
+                } catch(e: OutOfMemoryError) {
+                    queue.saveFailed(item.id,IllegalStateException(tr(Texts.string.out_of_memory),e))
+                    null
                 } catch(e: Exception) {
-                    val diagnostic=LocalDiagnostics.failure("DEV-001","capture-development",tr(Texts.string.development_failed_saved_dng_retained_value, e.message),e)
-                    update {it.copy(message=diagnostic)}
+                    queue.saveFailed(item.id,e)
+                    null
+                } finally {
+                    frame.close()
                 }
-                finally {frame.close();saving=false;controllerFinished(tr(Texts.string.capture_complete));main.post {changed();if(active && needsLut) scheduleLut()}}
+                main.post {
+                    saving=false
+                    queue.finishWrite(job)
+                    mutable.value=mutable.value.copy(message=if(job==null) "" else tr(Texts.string.capture_complete))
+                    controllerFinished(tr(Texts.string.capture_complete))
+                }
             }
         }
     },null,{status->update {it.copy(whiteBalance=status)}},{tag,result->
@@ -187,6 +194,19 @@ class CameraCoordinator(private val context: Context,private val repository: Pho
             selected=fallback;mutable.value=mutable.value.copy(selectedFocal=fallback.id,targetMm=fallback.targetMm);switchLens()
         }
     }
+    init {queue.attach(this)}
+
+    fun dismissCaptureError()=queue.dismissError()
+
+    internal fun queueChanged(developing: Int,writing: Int,errors: List<String>) {
+        mutable.value=mutable.value.copy(developing=developing,writing=writing,captureErrors=errors)
+    }
+
+    internal fun delivered(id: String,message: String) {
+        val state=mutable.value
+        mutable.value=state.copy(completed=id,message=if(state.busy || state.switching || state.updating) state.message else message)
+    }
+
     private fun controllerFinished(message: String): Unit {controller.processingFinished(message)}
     fun createPreview(uiContext: Context,rotation: Int): FilmPreviewView {
         LocalDiagnostics.event("CAM.createPreview","rotation=$rotation")
@@ -224,10 +244,10 @@ class CameraCoordinator(private val context: Context,private val repository: Pho
         active=false;generation++;switchSerial++;main.removeCallbacks(bake)
         if(request>0) FilmEngine.cancelBake(request);request=0;bakingId=0
         synchronized(lock) {shot=null;previewResults.clear()};controller.stop();view?.cancelSnapshot();view?.onPause();view=null
-        mutable.value=mutable.value.copy(ready=false,updating=false,busy=saving,processing=saving)
+        mutable.value=mutable.value.copy(ready=false,updating=false,busy=saving)
         FilmWorker.execute {FilmEngine.close()}
     }
-    fun close() {stop();controller.close()}
+    fun close() {queue.detach(this);stop();controller.close()}
     internal fun resetFrameProbe()=effect.resetFrameProbe()
     internal fun frameProbe()=effect.frameProbe()
     internal fun setPreviewFailureLimitForTest(maxPixels: Long)=controller.setPreviewFailureLimitForTest(maxPixels)
@@ -279,16 +299,16 @@ class CameraCoordinator(private val context: Context,private val repository: Pho
         }
     }
     fun capture(rotation: Int,autoSaveToGallery: Boolean) {
-        val s=mutable.value;if(!active || !s.ready || s.switching || s.busy || s.updating || s.framingPending || s.whiteBalance.pending) return
+        val s=mutable.value;if(!active || !s.canCapture) return
         if(android.os.StatFs(context.filesDir.path).availableBytes<300L*1024*1024) {mutable.value=s.copy(message=LocalDiagnostics.failure("SAVE-003","storage-check",tr(Texts.string.low_storage_keep_at_least_300_mb_free)));return}
         val frozen=recipe;mutable.value=s.copy(busy=true,ready=false,message=tr(Texts.string.capturing))
         LocalDiagnostics.event("SHOT.start","route=${s.info?.route} rotation=$rotation")
-        val timing=CaptureTiming {stage->update {it.copy(stage=stage,message=when(stage) {"rawDevelop"->tr(Texts.string.developing);"nativeCall"->tr(Texts.string.rendering_film_photo);"albumSave"->tr(Texts.string.saving_to_gallery);else->tr(Texts.string.processing_photo)})}}
+        val timing=CaptureTiming()
         val id="pair_"+UUID.randomUUID()
         fun submit(snapshot: PreviewSnapshot?,metadata: String) {
             if(!active) {update {it.copy(busy=false)};return}
             synchronized(lock) {shot=Shot(id,frozen,timing,metadata,snapshot,s.framing,autoSaveToGallery)}
-            if(snapshot!=null) FilmWorker.execute {runCatching {PairCaptureStore(context).preview(id,snapshot)}}
+            if(snapshot!=null) FilmWorker.write {runCatching {store.preview(id,snapshot)}}
             controller.capture(CaptureRecipe(),rotation)
         }
         if(comparison) {

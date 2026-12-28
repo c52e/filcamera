@@ -57,7 +57,7 @@ The project currently does not enable R8 minification.
 | DEV-001 | Develop and retain captured photo |
 | EDIT-001…003 | Open editor, render, memory |
 | IO-001 / IO-002 | Import / export DNG |
-| SAVE-001…003 | Save edited copy, publish gallery, low storage |
+| SAVE-001…004 | Save edited copy, publish gallery, low storage, save capture |
 | LIB-001…003 | Scan library, delete item, delete batch |
 | APP-001 / APP-002 / APP-010 | Uncaught exception, recipe restore, other operation |
 

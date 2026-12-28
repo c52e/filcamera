@@ -150,19 +150,49 @@ class StandardDngImportTest {
         }
     }
 
-    private fun synthetic(bits: Int,order: ByteOrder,requiredOpcode: Boolean=false,opcodeList: ByteArray?=null): ByteArray {
+    @Test fun uncompressedCaptureStripOver32MiBInBothByteOrders() {
+        val w=4096
+        val h=4098
+        val description=JSONObject().put("format",DngRawFile.FORMAT).put("developer",VulkanRawDeveloper.ID)
+            .put("width",w).put("height",h).put("rotation",90).put("pattern","RGGB")
+            .put("crop",org.json.JSONArray(listOf(0,0,w,h))).put("black",org.json.JSONArray("[0,0,0,0]"))
+            .put("white",65535).put("gains",org.json.JSONArray("[1,1,1,1]"))
+            .put("cameraToSrgb",org.json.JSONArray("[1,0,0,0,1,0,0,0,1]")).put("record",JSONObject())
+        for(order in listOf(ByteOrder.LITTLE_ENDIAN,ByteOrder.BIG_ENDIAN)) {
+            val file=File.createTempFile("capture-strip",".dng",app.cacheDir)
+            try {
+                val header=synthetic(16,order,width=w,height=h,description=description)
+                java.io.RandomAccessFile(file,"rw").use {
+                    it.write(header)
+                    val stripStart=header.size.toLong()-2 // synthetic includes the first sample
+                    it.seek(stripStart+w*h*2-2)
+                    it.write(ByteBuffer.allocate(2).order(order).putShort(0x4567).array())
+                }
+                val pixels=DngRawFile.read(file).frame.bytes.duplicate().order(ByteOrder.LITTLE_ENDIAN)
+                assertEquals(0x1234,pixels.getShort(0).toInt())
+                assertEquals(0x4567,pixels.getShort(w*h*2-2).toInt())
+            } finally {file.delete()}
+        }
+    }
+
+    private fun synthetic(bits: Int,order: ByteOrder,requiredOpcode: Boolean=false,opcodeList: ByteArray?=null,
+                          width: Int=8,height: Int=6,description: JSONObject?=null): ByteArray {
         data class Entry(val id: Int,val type: Int,val count: Int,val data: ByteArray)
         val tags=ArrayList<Entry>()
         fun shorts(id: Int,vararg values: Int) {tags+=Entry(id,3,values.size,ByteBuffer.allocate(values.size*2).order(order).apply {values.forEach {putShort(it.toShort())}}.array())}
         fun longs(id: Int,vararg values: Int) {tags+=Entry(id,4,values.size,ByteBuffer.allocate(values.size*4).order(order).apply {values.forEach(::putInt)}.array())}
         fun rationals(id: Int,vararg values: Int) {tags+=Entry(id,5,values.size,ByteBuffer.allocate(values.size*8).order(order).apply {values.forEach {putInt(it);putInt(1)}}.array())}
-        longs(256,8);longs(257,6);shorts(258,bits);shorts(259,1);shorts(262,32803);shorts(274,6);shorts(277,1)
-        longs(273,0);longs(278,6);longs(279,8*6*bits/8);shorts(33421,2,2)
+        longs(256,width);longs(257,height);shorts(258,bits);shorts(259,1);shorts(262,32803);shorts(274,6);shorts(277,1)
+        longs(273,0);longs(278,height);longs(279,width*height*bits/8);shorts(33421,2,2)
         tags+=Entry(33422,1,4,byteArrayOf(0,1,1,2));tags+=Entry(50706,1,4,byteArrayOf(1,4,0,0))
         rationals(50721,1,0,0,0,1,0,0,0,1);rationals(50728,1,1,1);longs(50717,(1 shl bits)-1)
         longs(50719,1,1);longs(50720,6,4)
         if(requiredOpcode) tags+=Entry(51009,7,20,ByteBuffer.allocate(20).order(ByteOrder.BIG_ENDIAN).putInt(1).putInt(999).putInt(0x01030000).putInt(0).putInt(0).array())
         opcodeList?.let {tags+=Entry(51009,7,it.size,it)}
+        if(description!=null) {
+            val bytes=(description.toString()+0.toChar()).toByteArray()
+            tags+=Entry(270,2,bytes.size,bytes)
+        }
         tags.sortBy {it.id};var tail=8+2+tags.size*12+4
         val buffer=ByteBuffer.allocate(4096).order(order)
         buffer.putShort(if(order==ByteOrder.LITTLE_ENDIAN) 0x4949.toShort() else 0x4d4d.toShort()).putShort(42).putInt(8).putShort(tags.size.toShort())
@@ -174,7 +204,8 @@ class StandardDngImportTest {
             else {buffer.putInt(tail);val saved=buffer.position();buffer.position(tail);buffer.put(entry.data);tail=buffer.position();buffer.position(saved)}
         }
         buffer.putInt(0);buffer.putInt(stripEntry,tail);buffer.position(tail)
-        if(bits==16) repeat(48) {buffer.putShort((100+it).toShort())}
+        if(description!=null) buffer.putShort(0x1234)
+        else if(bits==16) repeat(48) {buffer.putShort((100+it).toShort())}
         else {
             for(i in 0 until 48 step 2) {
                 val a=100+i;val b=101+i

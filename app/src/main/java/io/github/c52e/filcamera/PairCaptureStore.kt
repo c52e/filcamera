@@ -1,5 +1,6 @@
 package io.github.c52e.filcamera
 
+import io.github.c52e.filcamera.imaging.RawFrame
 import io.github.c52e.filcamera.imaging.RawLimits
 
 import io.github.c52e.filcamera.strings.tr
@@ -22,7 +23,7 @@ import org.json.JSONObject
 import java.io.File
 import java.security.MessageDigest
 
-/** All methods run on the activity's single IO/native owner. A saved DNG survives later failures. */
+/** Save on the capture writer, then run the returned job on FilmWorker. A saved DNG survives later failures. */
 class PairCaptureStore(private val context: Context) {
     private val lab=File(context.filesDir,"lab")
     fun preview(id: String, snapshot: PreviewSnapshot) {
@@ -30,12 +31,17 @@ class PairCaptureStore(private val context: Context) {
         savePixels(File(dir,"isp.jpg"),snapshot.width,snapshot.height,snapshot.isp)
         savePixels(File(dir,"preview-film.jpg"),snapshot.width,snapshot.height,snapshot.film)
     }
-    fun finish(id: String, snapshot: PreviewSnapshot?, previewResult: CaptureResult?, frame: CapturedFrame,recipe: FilmRecipe=FilmRecipe(),timing: CaptureTiming=CaptureTiming(), previewMetadata: String="{}",framing: CaptureFraming?=null): File {
+    // Only metadata and the DNG cross threads. The sensor copy is test-only.
+    class Saved(val id: String,val timing: CaptureTiming,val autoSaveToGallery: Boolean,
+        val recipe: FilmRecipe,val selected: CaptureFraming,val rotation: Int,val captureEv: Float,
+        val grainSeed: Long,val captureExif: JSONObject,val report: JSONObject,val referenceRaw: RawFrame?)
+
+    fun save(id: String, snapshot: PreviewSnapshot?, previewResult: CaptureResult?, frame: CapturedFrame,recipe: FilmRecipe=FilmRecipe(),timing: CaptureTiming=CaptureTiming(), previewMetadata: String="{}",framing: CaptureFraming?,autoSaveToGallery: Boolean): Saved {
         val dir=File(lab,"pairs/$id").apply { mkdirs() }
-        var ownedInput: VulkanRawDeveloper.FilmInput?=null
         val grainSeed=PreviewLut.digest(id.toByteArray(Charsets.UTF_8)).take(8).toLong(16)
         val captureEv=frame.captureEv
         val report=JSONObject().put("schema",1).put("status","incomplete")
+            .put("capturedAtMs",frame.captureTime?.toInstant()?.toEpochMilli())
             .put("pairing",if(snapshot==null) "raw-only" else "preceding preview; not synchronized RAW frame")
             .put("previewTimestampNs",snapshot?.timestampNs ?: 0L).put("previewMetadataMatched",previewResult!=null)
             .put("preview",previewResult?.let(::metadata) ?: JSONObject.NULL)
@@ -52,83 +58,103 @@ class PairCaptureStore(private val context: Context) {
         val output=File(dir,"report.json")
         try {
             require(frame.image.format==ImageFormat.RAW_SENSOR) { tr(Texts.string.this_session_did_not_provide_raw_for_comparison) }
-            frame.use {
-                val rawResult=runCatching { timing.stage("rawMetadata") { RawMetadata.frame(frame) } }
-                val captureExif=JpegCaptureMetadata.atCapture(frame)
-                report.put("captureExif",captureExif)
-                val description=rawResult.mapCatching { DngRawFile.description(it,frame.rotation,JSONObject().put("captureEv",captureEv.toDouble()).put("captureExif",captureExif)
-                    .put("whiteBalance",whiteBalance(frame)).put("recipe",recipe.json()).put("grainSeed",grainSeed).put("captureId",id).put("framing",framing?.json() ?: JSONObject.NULL)
-                    .put("rawEngineIdentity",JSONObject(context.assets.open("raw-vulkan/engine.json").bufferedReader().use { it.readText() }))) }
-                report.put("rawStorage",DngRawFile.FORMAT)
-                val dngFile=File(dir,"original.dng");val pendingDng=File(dir,"original.dng.pending")
-                timing.stage("dngSave") { try { pendingDng.outputStream().buffered().use { stream ->
-                    DngCreator(frame.characteristics,frame.result).use { dng ->
-                        description.getOrNull()?.let { dng.setDescription(it) }
-                        dng.setOrientation(when(frame.rotation) { 90->6;180->3;270->8;else->1 })
-                        dng.writeImage(stream,frame.image)
+            val rawResult=runCatching { timing.stage("rawMetadata") { RawMetadata.frame(frame) } }
+            val captureExif=JpegCaptureMetadata.atCapture(frame)
+            report.put("captureExif",captureExif)
+            val description=rawResult.mapCatching { DngRawFile.description(it,frame.rotation,JSONObject().put("captureEv",captureEv.toDouble()).put("captureExif",captureExif)
+                .put("whiteBalance",whiteBalance(frame)).put("recipe",recipe.json()).put("grainSeed",grainSeed).put("captureId",id).put("framing",framing?.json() ?: JSONObject.NULL)
+                .put("rawEngineIdentity",JSONObject(context.assets.open("raw-vulkan/engine.json").bufferedReader().use { it.readText() }))) }
+            report.put("rawStorage",DngRawFile.FORMAT)
+            val dngFile=File(dir,"original.dng");val pendingDng=File(dir,"original.dng.pending")
+            timing.stage("dngSave") { try { pendingDng.outputStream().buffered().use { stream ->
+                DngCreator(frame.characteristics,frame.result).use { dng ->
+                    description.getOrNull()?.let { dng.setDescription(it) }
+                    dng.setOrientation(when(frame.rotation) { 90->6;180->3;270->8;else->1 })
+                    dng.writeImage(stream,frame.image)
+                }
+            }
+                java.nio.file.Files.move(pendingDng.toPath(),dngFile.toPath(),java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+            } finally {pendingDng.delete()} }
+            description.getOrThrow()
+            if(snapshot!=null) require(File(dir,"isp.jpg").isFile && File(dir,"preview-film.jpg").isFile) { tr(Texts.string.preview_images_were_not_saved_dng_retained) }
+            val raw=rawResult.getOrThrow()
+            report.put("black",JSONArray(raw.black.toList())).put("white",raw.white)
+                .put("gains",JSONArray(raw.gains.toList())).put("cameraToSrgb",JSONArray(raw.cameraToSrgb.toList()))
+                .put("rawDeveloper",VulkanRawDeveloper.ID)
+                .put("rawEngineIdentity",JSONObject(context.assets.open("raw-vulkan/engine.json").bufferedReader().use { it.readText() }))
+            val selected=framing ?: CaptureFraming.create(raw.right-raw.left,raw.bottom-raw.top,null,null)
+            require(selected.width==raw.right-raw.left && selected.height==raw.bottom-raw.top) { tr(Texts.string.raw_active_area_changed_dng_retained) }
+            selected.optics?.focalMm?.let {expected->
+                val actual=frame.result[R.LENS_FOCAL_LENGTH]?.toDouble()
+                require(actual!=null && kotlin.math.abs(actual-expected)<.0001) { tr(Texts.string.capture_lens_focal_length_changed_dng_retained) }
+            }
+            require(selected.lens==null || selected.lens==frame.lens) {tr(Texts.string.raw_lens_does_not_match_shutter_record_dng_retained)}
+            report.put("framing",selected.json())
+            val rotation=frame.rotation
+            // Only the round-trip test needs a second, independent copy of the sensor data.
+            val referenceRaw=if(verifyDngRoundTrip) raw.copy(bytes=java.nio.ByteBuffer.allocateDirect(raw.bytes.capacity()).apply {
+                put(raw.bytes.duplicate().apply { clear() })
+                rewind()
+            }) else null
+            return Saved(id,timing,autoSaveToGallery,recipe,selected,rotation,captureEv,grainSeed,captureExif,report,referenceRaw)
+        } catch(e: Exception) {
+            report.put("status","failed").put("error",e.toString())
+            output.writeText(report.toString(2))
+            throw e
+        }
+    }
+
+    fun develop(saved: Saved): File = with(saved) {
+        val dir=File(lab,"pairs/$id")
+        val dngFile=File(dir,"original.dng")
+        val output=File(dir,"report.json")
+        var ownedInput: VulkanRawDeveloper.FilmInput?=null
+        try {
+            val loaded=timing.stage("dngRead") { DngRawFile.read(dngFile) }
+            require(loaded.rotation==rotation && loaded.record.getString("captureId")==id)
+            val decoded=loaded.frame
+            val developer=VulkanRawDeveloper(RawLimits.MAX_PIXELS)
+            val linear=timing.stage("rawDevelop") { developer.developGpuProPhoto(decoded,rotation,selected.crop) }.also {ownedInput=it}
+            report.put("rawDevelop",JSONObject(developer.diagnostics))
+            if(referenceRaw!=null) {
+                require(loaded.rotation==rotation && loaded.record.getLong("grainSeed")==grainSeed)
+                require(loaded.record.getDouble("captureEv").toFloat()==captureEv)
+                require(loaded.record.getJSONObject("recipe").toString()==recipe.json().toString())
+                timing.stage("testDngDevelop") {developer.developProPhoto(decoded,rotation,selected.crop)}.use {reread->
+                    developer.developProPhoto(referenceRaw,rotation,selected.crop).use {reference->
+                        require(reread.width==linear.width && reread.height==linear.height)
+                        var maximum=0.0;var squares=0.0
+                        val original=reference.pixels.asFloatBuffer();val restored=reread.pixels.asFloatBuffer()
+                        for(i in 0 until original.capacity()) {val d=kotlin.math.abs(original.get(i).toDouble()-restored.get(i));maximum=maxOf(maximum,d);squares+=d*d}
+                        val rms=kotlin.math.sqrt(squares/original.capacity())
+                        report.put("dngRoundTrip",JSONObject().put("maxError",maximum).put("rms",rms))
+                        require(maximum<=1e-5 && rms<=1e-6) {"DNG round trip mismatch"}
                     }
                 }
-                    java.nio.file.Files.move(pendingDng.toPath(),dngFile.toPath(),java.nio.file.StandardCopyOption.ATOMIC_MOVE)
-                } finally {pendingDng.delete()} }
-                description.getOrThrow()
-                if(snapshot!=null) require(File(dir,"isp.jpg").isFile && File(dir,"preview-film.jpg").isFile) { tr(Texts.string.preview_images_were_not_saved_dng_retained) }
-                val raw=rawResult.getOrThrow()
-                report.put("black",JSONArray(raw.black.toList())).put("white",raw.white)
-                    .put("gains",JSONArray(raw.gains.toList())).put("cameraToSrgb",JSONArray(raw.cameraToSrgb.toList()))
-                    .put("rawDeveloper",VulkanRawDeveloper.ID)
-                    .put("rawEngineIdentity",JSONObject(context.assets.open("raw-vulkan/engine.json").bufferedReader().use { it.readText() }))
-                val selected=framing ?: CaptureFraming.create(raw.right-raw.left,raw.bottom-raw.top,null,null)
-                require(selected.width==raw.right-raw.left && selected.height==raw.bottom-raw.top) { tr(Texts.string.raw_active_area_changed_dng_retained) }
-                selected.optics?.focalMm?.let {expected->
-                    val actual=frame.result[R.LENS_FOCAL_LENGTH]?.toDouble()
-                    require(actual!=null && kotlin.math.abs(actual-expected)<.0001) { tr(Texts.string.capture_lens_focal_length_changed_dng_retained) }
-                }
-                require(selected.lens==null || selected.lens==frame.lens) {tr(Texts.string.raw_lens_does_not_match_shutter_record_dng_retained)}
-                report.put("framing",selected.json())
-                val developer=VulkanRawDeveloper(RawLimits.MAX_PIXELS)
-                val linear=timing.stage("rawDevelop") { developer.developGpuProPhoto(raw,frame.rotation,selected.crop) }.also {ownedInput=it}
-                report.put("rawDevelop",JSONObject(developer.diagnostics))
-                if(verifyDngRoundTrip) {
-                    val loaded=timing.stage("testDngRead") {DngRawFile.read(dngFile)}
-                    val reread=timing.stage("testDngDevelop") {VulkanRawDeveloper(RawLimits.MAX_PIXELS).developProPhoto(loaded.frame,loaded.rotation,selected.crop)}
-                    require(loaded.rotation==frame.rotation && loaded.record.getLong("grainSeed")==grainSeed)
-                    require(loaded.record.getDouble("captureEv").toFloat()==captureEv)
-                    require(loaded.record.getJSONObject("recipe").toString()==recipe.json().toString())
-                    require(reread.width==linear.width && reread.height==linear.height)
-                    var maximum=0.0;var squares=0.0
-                    val reference=VulkanRawDeveloper(RawLimits.MAX_PIXELS).developProPhoto(raw,frame.rotation,selected.crop)
-                    val original=reference.pixels.asFloatBuffer();val restored=reread.pixels.asFloatBuffer()
-                    for(i in 0 until original.capacity()) {val d=kotlin.math.abs(original.get(i).toDouble()-restored.get(i));maximum=maxOf(maximum,d);squares+=d*d}
-                    val rms=kotlin.math.sqrt(squares/original.capacity())
-                    report.put("dngRoundTrip",JSONObject().put("maxError",maximum).put("rms",rms))
-                    reread.close();reference.close()
-                    require(maximum<=1e-5 && rms<=1e-6) {"DNG round trip mismatch"}
-                }
-                frame.close()
-                val w=linear.width;val h=linear.height
-                val assets=timing.stage("assetVerify") {prepareFilmAssets(context)}
-                val rgba=timing.stage("outputAllocate") { FilmOutput.buffer(w,h) }
-                val details=timing.stage("nativeCall") { JSONObject(FilmEngine.render(assets.path,w,h,recipe,
-                    SystemClock.elapsedRealtimeNanos(),grainSeed,rgba,linear.cpuPixels,linear.gpuImage,captureEv=captureEv)) }
-                check(!details.getBoolean("cancelled"))
-                val encoding=timing.stage("photoEncode") { PhotoOutput.write(rgba,w,h,File(dir,"final.jpg"),selected,JpegCaptureMetadata.read(dngFile,captureExif)) }
-                report.put("output",PhotoOutput.metadata(File(dir,"final.jpg"),encoding))
-                report.put("resolvedSpatial",details.getJSONObject("resolvedSpatial"))
-                    .put("render",details).put("status","complete").put("width",w).put("height",h)
             }
+            val w=linear.width;val h=linear.height
+            val assets=timing.stage("assetVerify") {prepareFilmAssets(context)}
+            val rgba=timing.stage("outputAllocate") { FilmOutput.buffer(w,h) }
+            val details=timing.stage("nativeCall") { JSONObject(FilmEngine.render(assets.path,w,h,recipe,
+                SystemClock.elapsedRealtimeNanos(),grainSeed,rgba,linear.cpuPixels,linear.gpuImage,captureEv=captureEv)) }
+            check(!details.getBoolean("cancelled"))
+            val encoding=timing.stage("photoEncode") { PhotoOutput.write(rgba,w,h,File(dir,"final.jpg"),selected,JpegCaptureMetadata.read(dngFile,captureExif)) }
+            report.put("output",PhotoOutput.metadata(File(dir,"final.jpg"),encoding))
+            report.put("resolvedSpatial",details.getJSONObject("resolvedSpatial"))
+                .put("render",details).put("status","complete").put("width",w).put("height",h)
         } catch(e: OutOfMemoryError) {report.put("status","failed").put("error",tr(Texts.string.out_of_memory));throw IllegalStateException(tr(Texts.string.out_of_memory_saved_dng_retained),e)
         } catch(e: Exception) { report.put("status","failed").put("error",e.toString());throw e }
         finally {
             ownedInput?.close()
-            frame.close()
             try { timing.stage("fileVerify") { report.put("files",JSONObject().also { hashes -> dir.listFiles()?.filter { it.isFile && it.name!="report.json" }?.forEach { hashes.put(it.name,hash(it)) } }) } }
             finally { timing.stage("nativeRelease") { FilmEngine.close() } }
             timing.mark("processingComplete")
             report.put("timing",timing.json())
             output.writeText(report.toString(2))
         }
-        return dir
+        dir
     }
+
     companion object {
         @Volatile var verifyDngRoundTrip=false // Instrumentation only; no extra develop in production.
         fun whiteBalance(frame: CapturedFrame)=JSONObject().put("version",3).put("mode",when(frame.whiteBalance.source) {

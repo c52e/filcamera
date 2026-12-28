@@ -4,6 +4,8 @@ import android.app.Application
 import io.github.c52e.filcamera.strings.Strings
 
 class FILCameraApplication : Application() {
+    internal val captures by lazy { CaptureQueue(this) }
+
     override fun onCreate() {
         super.onCreate()
         Strings.initialize(this)

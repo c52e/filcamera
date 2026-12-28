@@ -42,12 +42,10 @@ object PhotoOutput {
             return Encoding(productionEncoder,(encoded-start)/1e6,(android.os.SystemClock.elapsedRealtimeNanos()-encoded)/1e6)
         } finally { pending.delete() }
     }
-    fun result(dir: File)=file(dir,"final")
-    fun file(dir: File,role: String): File? {
+    fun result(dir: File,report: JSONObject): File? {
         return try {
-            val report=JSONObject(File(dir,"report.json").readText())
-            val explicit=if(role=="final") report.optJSONObject("output")?.optString("file") else null
-            val name=explicit?.takeIf { it.isNotBlank() } ?: report.getJSONObject("files").keys().asSequence().firstOrNull { it.startsWith("$role.") && it.substringAfterLast('.')!="f32" } ?: return null
+            val explicit=report.optJSONObject("output")?.optString("file")
+            val name=explicit?.takeIf { it.isNotBlank() } ?: report.getJSONObject("files").keys().asSequence().firstOrNull { it.startsWith("final.") && it.substringAfterLast('.')!="f32" } ?: return null
             if(File(name).name!=name) return null
             File(dir,name).takeIf { it.isFile }
         } catch(_: Exception) { null }

@@ -130,18 +130,31 @@ object DngRawFile {
             require(sizes[i]>0 && offsets[i]>=previousEnd && offsets[i]<=f.length()-sizes[i]) {tr(Texts.string.dng_data_blocks_overlap_or_are_out_of_bounds)}
             previousEnd=offsets[i]+sizes[i]
         }
+        fun littleEndian(data: ByteArray,start: Int,length: Int) {
+            if(order==ByteOrder.BIG_ENDIAN) for(k in start until start+length step 2) {
+                val a=data[k];data[k]=data[k+1];data[k+1]=a
+            }
+        }
         val pixels=ByteArray((w*h*2).toInt())
         for(i in offsets.indices) {
             if(cancelled()) throw InterruptedException()
             val x=(i%across)*tileWidth;val y=(i/across)*tileHeight
             val blockHeight=if(tiled) tileHeight else minOf(tileHeight,h-y)
             val n=tileWidth*blockHeight*2
+            // Camera2 can write a single uncompressed strip larger than 32 MiB.
+            // Its destination is already bounded by the validated image dimensions.
+            if(!tiled && compression==1L) {
+                require(sizes[i]==n) {tr(Texts.string.incorrect_dng_raw_strip_length)}
+                val start=(y*w*2).toInt()
+                f.seek(offsets[i])
+                f.readFully(pixels,start,n.toInt())
+                littleEndian(pixels,start,n.toInt())
+                continue
+            }
             require(n<=32L*1024*1024 && sizes[i]<=32L*1024*1024)
             val block=if(compression==7L) decodeJpeg(bytes(offsets[i],sizes[i].toInt()),tileWidth.toInt(),blockHeight.toInt()) else {
                 require(sizes[i]==n) {tr(Texts.string.incorrect_dng_raw_strip_length)}
-                bytes(offsets[i],n.toInt()).also {b->
-                    if(order==ByteOrder.BIG_ENDIAN) for(k in b.indices step 2) {val a=b[k];b[k]=b[k+1];b[k+1]=a}
-                }
+                bytes(offsets[i],n.toInt()).also { littleEndian(it,0,it.size) }
             }
             require(block.size.toLong()==n)
             val copyWidth=minOf(tileWidth,w-x).toInt()*2

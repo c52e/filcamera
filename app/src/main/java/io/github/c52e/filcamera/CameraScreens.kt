@@ -52,7 +52,8 @@ import java.io.File
     recent: File?,permission: Boolean,epoch: Int,landscape: Boolean,panel: String,openPanel: (String)->Unit,
     openLibrary: ()->Unit,capture: ()->Unit,requestPermission: ()->Unit,retry: ()->Unit,notice: @Composable ()->Unit) {
     val context=LocalContext.current
-    val canShoot=permission && camera.ready && !camera.busy && !camera.updating && !camera.framingPending && !camera.switching && !camera.whiteBalance.pending
+    val shutterBusy=camera.busy || camera.queueFull
+    val canShoot=permission && camera.canCapture
     @Composable fun action(label: String,enabled: Boolean=true,click: ()->Unit) {
         CameraIconButton(if(label==tr(Texts.string.settings)) CameraIcons.Settings else CameraIcons.Tune,label,enabled,onClick=click)
     }
@@ -70,9 +71,9 @@ import java.io.File
     }
     @Composable fun shutter(size: Dp=78.dp) {
         Box(Modifier.size(size).border(2.dp,if(canShoot) Accent else Muted,CircleShape).padding(if(size<78.dp) 4.dp else 6.dp)
-            .background(if(camera.busy) Color.DarkGray else Accent,CircleShape).clickable(enabled=canShoot,onClick=capture)
+            .background(if(shutterBusy) Color.DarkGray else Accent,CircleShape).clickable(enabled=canShoot,onClick=capture)
             .semantics {contentDescription=tr(Texts.string.capture)},contentAlignment=Alignment.Center) {
-            if(camera.busy) CircularProgressIndicator(Modifier.size(30.dp),color=Accent,strokeWidth=2.dp)
+            if(shutterBusy) CircularProgressIndicator(Modifier.size(30.dp),color=Accent,strokeWidth=2.dp)
         }
     }
     @Composable fun library() {
@@ -111,7 +112,9 @@ import java.io.File
                 Button(onClick=requestPermission) {Text(tr(Texts.string.allow_camera_access))}
                 TextButton(onClick={context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,Uri.parse("package:"+context.packageName)))}) {Text(tr(Texts.string.open_permission_settings))}
             }
-            if(camera.processing) Text(tr(Texts.string.capture_complete_can_move),color=Accent,fontSize=16.sp)
+            if(camera.developing>0) Text(tr(Texts.string.developing_count,camera.developing),
+                Modifier.align(Alignment.BottomCenter).padding(8.dp).background(Color.Black.copy(alpha=.7f),RoundedCornerShape(12.dp))
+                    .padding(horizontal=12.dp,vertical=5.dp),color=Accent,fontSize=13.sp)
             Box(Modifier.align(Alignment.TopCenter).padding(top=56.dp)) {notice()}
             val message=when {camera.switching->tr(Texts.string.switching_lens_2);camera.whiteBalance.error.isNotBlank()->camera.whiteBalance.error;camera.whiteBalance.pending->tr(Texts.string.updating_white_balance);camera.updating->tr(Texts.string.updating_preview);camera.framingPending->tr(Texts.string.adjusting_framing);else->camera.message}
             if(message.isNotBlank()) Column(Modifier.align(Alignment.TopStart).padding(8.dp)

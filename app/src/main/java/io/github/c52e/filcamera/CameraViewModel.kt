@@ -21,16 +21,20 @@ class CameraViewModel(app: Application): AndroidViewModel(app) {
     private val mutable=MutableStateFlow(Ui(recipe=loaded.getOrDefault(FilmRecipe()),message=loaded.exceptionOrNull()?.let {LocalDiagnostics.failure("APP-002","restore-recipe",tr(Texts.string.could_not_restore_the_last_recipe_using_defaults_value, it.message),it)}.orEmpty()))
     val state=mutable.asStateFlow()
     private val main=Handler(Looper.getMainLooper())
-    val repository=PhotoRepository(app)
+    private val captures=(app as FILCameraApplication).captures
+    val repository=captures.repository
     internal val preferences=AppPreferences(app)
-    val camera=CameraCoordinator(app,repository,::refresh)
+    val camera=CameraCoordinator(app,captures,::libraryChanged,::refresh)
     internal val captureOrientation=CaptureOrientation()
     val editor=EditSession(app,repository,::refresh)
     init {refresh()}
     fun capture(rotation: Int)=camera.capture(rotation,preferences.autoSaveToGallery.value)
     fun saveCopy(done: (PhotoRepository.Version?,String?)->Unit)=editor.save(preferences.autoSaveToGallery.value,done)
     fun recipe(value: FilmRecipe) {value.save(getApplication());mutable.value=mutable.value.copy(recipe=value);camera.changeRecipe(value)}
-    fun refresh() {FilmWorker.execute {try {val photos=repository.scan();main.post {mutable.value=mutable.value.copy(photos=photos,libraryLoaded=true)}} catch(e: Exception) {message(LocalDiagnostics.failure("LIB-001","library-scan",e.message ?: tr(Texts.string.could_not_read_library),e))}}}
+    private fun libraryChanged(photos: List<PhotoRepository.Photo>) {
+        mutable.value=mutable.value.copy(photos=photos,libraryLoaded=true)
+    }
+    fun refresh() {FilmWorker.execute {try {val photos=repository.scan();main.post {libraryChanged(photos)}} catch(e: Exception) {message(LocalDiagnostics.failure("LIB-001","library-scan",e.message ?: tr(Texts.string.could_not_read_library),e))}}}
     fun message(value: String,persistent: Boolean=true) {main.post {
         mutable.value=mutable.value.copy(message=value,messagePersistent=persistent,messageId=mutable.value.messageId+1)
     }}

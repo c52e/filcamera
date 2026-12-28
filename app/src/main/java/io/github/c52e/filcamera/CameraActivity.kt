@@ -168,14 +168,16 @@ class CameraActivity: ComponentActivity() {
         }
     }
     @Composable fun notice() {
-        if(ui.message.isNotBlank()) Surface(
+        val error=camera.captureErrors.firstOrNull()?.takeIf {ui.message.isBlank()}
+        val text=error ?: ui.message
+        if(text.isNotBlank()) Surface(
             modifier=Modifier.padding(horizontal=12.dp).widthIn(max=420.dp).semantics {liveRegion=LiveRegionMode.Polite},
             shape=RoundedCornerShape(12.dp),color=Color(0xff343027),shadowElevation=6.dp) {
             Column(Modifier.padding(horizontal=16.dp)) {
-                Text(ui.message,Modifier.fillMaxWidth().heightIn(max=220.dp).verticalScroll(remember(ui.messageId) {ScrollState(0)}).padding(vertical=12.dp),fontSize=13.sp)
-                if(ui.messagePersistent) Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.End) {
-                    if(ui.message.contains("FILCamera ")) TextButton(onClick={panel="diagnostics"}) {Text(tr(Texts.string.diagnostic_details))}
-                    TextButton(onClick={model.dismissMessage(ui.messageId)}) {Text(tr(Texts.string.close))}
+                Text(text,Modifier.fillMaxWidth().heightIn(max=220.dp).verticalScroll(remember(ui.messageId,error) {ScrollState(0)}).padding(vertical=12.dp),fontSize=13.sp)
+                if(error!=null || ui.messagePersistent) Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.End) {
+                    if(text.contains("FILCamera ")) TextButton(onClick={panel="diagnostics"}) {Text(tr(Texts.string.diagnostic_details))}
+                    TextButton(onClick={if(error!=null) model.camera.dismissCaptureError() else model.dismissMessage(ui.messageId)}) {Text(tr(Texts.string.close))}
                 }
             }
         }

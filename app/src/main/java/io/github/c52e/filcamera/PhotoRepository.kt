@@ -47,17 +47,23 @@ class PhotoRepository(private val context: Context) {
             }
         }.orEmpty()
         val result=mutableListOf<Photo>()
-        fun add(id: String,source: File,record: File,base: Version?) {
+        fun add(id: String,source: File,record: File,base: Version?,date: Long=record.lastModified()) {
             if(!source.isFile) return
             val relative=source.relativeTo(lab).invariantSeparatorsPath
             val versions=mutableListOf<Version>();base?.let(versions::add)
             edits.filter {it.second.optString("photoId").takeIf {key->key.isNotBlank()}?.let {key->key==id} ?: (it.second.optJSONObject("input")?.optString("file")==relative)}
                 .sortedBy {it.first.lastModified()}.forEach {versions+=Version(it.first.nameWithoutExtension,it.third,it.first)}
-            result+=Photo(id,source,record,record.lastModified().takeIf {it>0} ?: source.lastModified(),versions)
+            result+=Photo(id,source,record,date.takeIf {it>0} ?: source.lastModified(),versions)
         }
         File(lab,"pairs").listFiles()?.filter {it.isDirectory}?.forEach {dir->
-            val record=File(dir,"report.json");val image=PhotoOutput.result(dir)
-            add(dir.name,File(dir,"original.dng"),record,image?.let {Version(dir.name,it,record)})
+            if(FilmWorker.isPending(dir.name)) return@forEach
+            val record=File(dir,"report.json")
+            val report=json(record)
+            val image=report?.let {PhotoOutput.result(dir,it)}
+            val source=File(dir,"original.dng")
+            val date=report?.optLong("capturedAtMs")?.takeIf {it>0}
+                ?: source.lastModified().takeIf {it>0} ?: record.lastModified()
+            add(dir.name,source,record,image?.let {Version(dir.name,it,record)},date)
         }
         File(lab,"imports").listFiles()?.filter {it.extension=="json"}?.forEach {record->
             val entry=json(record) ?: return@forEach

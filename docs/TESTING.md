@@ -16,9 +16,19 @@ The capture/edit acceptance test requires camera permission and adds one photo a
 two darkroom copies. With automatic gallery saving off, batch saving still works
 and repeating the batch reuses the gallery copy. The test saves a darkroom copy
 with each setting and checks that only the enabled save adds a gallery copy.
-The preview pause test changes the setting during processing and checks that
-the capture uses the value from shutter time. Both tests
-restore the gallery setting. The capture/edit test also restores language and orientation.
+The background capture test holds development while taking ten photos. It checks
+that preview frames continue, the shutter locks at ten outstanding photos and
+each photo uses the gallery setting from shutter time. The first result must appear
+before the queue empties. Changing the recipe and returning from the library must
+also restore the shutter while development continues. A separate three-shot test
+simulates two gallery failures and checks that one grouped notice survives the
+next successful shot. Both tests restore the gallery setting.
+
+The lifecycle test blocks the temporary DNG and JPEG paths of two new captures
+to simulate write failures. It finishes the activity and reopens it in the same
+process with two jobs pending. It checks recovery, retention of the failed
+render's original, capture timestamps and a sensor vs. DNG render comparison.
+The tests retain the resulting files and diagnostic reports. The capture/edit test also restores language and orientation.
 
 For batch original export, select a capture with edits and undeveloped imports.
 Cancel the folder picker and verify the selection remains. Export twice to the
