@@ -295,4 +295,8 @@
     <string name="photos_imported">"已导入 %1$d 张照片。"</string>
     <string name="photos_import_failed">"%1$d 张失败，%2$d 张未处理。"</string>
     <string name="photo_import_failure">"第 %1$d 张：%2$s"</string>
+    <string name="guide_grid">参考线</string>
+    <string name="grid_thirds">三分法</string>
+    <string name="grid_golden">黄金分割</string>
+    <string name="camera_level">水平仪</string>
 </resources>

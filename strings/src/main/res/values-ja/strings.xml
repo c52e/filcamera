@@ -296,4 +296,8 @@
     <string name="photos_imported">"%1$d 枚の写真をインポートしました。"</string>
     <string name="photos_import_failed">"%1$d 枚失敗、%2$d 枚未処理。"</string>
     <string name="photo_import_failure">"%1$d 枚目：%2$s"</string>
+    <string name="guide_grid">グリッド</string>
+    <string name="grid_thirds">三分割</string>
+    <string name="grid_golden">黄金分割</string>
+    <string name="camera_level">水準器</string>
 </resources>

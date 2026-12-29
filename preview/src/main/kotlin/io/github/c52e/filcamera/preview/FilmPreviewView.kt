@@ -43,6 +43,9 @@ class FilmPreviewView(context: Context,
     @Volatile var recipe = FilmRecipe()
     @Volatile var bypass = false
     @Volatile var displayRotationDegrees = 0
+    /** Delivered on the UI thread when the rendered image aspect changes. */
+    @Volatile var onImageAspectChanged: ((Float)->Unit)? = null
+    private var reportedAspect = 0f
     @Volatile var sourceWidth = 1280
     @Volatile var sourceHeight = 960
     @Volatile var realtimeTimestamps = false
@@ -170,6 +173,10 @@ class FilmPreviewView(context: Context,
                 val displayDegrees=displayRotationDegrees
                 val rotation=PreviewGeometry.rotation(displayDegrees)
                 val aspect=PreviewGeometry.aspect(textureMatrix,sourceWidth,sourceHeight,rotation)
+                if (aspect != reportedAspect && onImageAspectChanged != null) {
+                    reportedAspect = aspect
+                    post { onImageAspectChanged?.invoke(aspect) }
+                }
                 val screenAspect=widthPx.toFloat()/heightPx
                 if(fresh) effect?.frame(oes,textureMatrix,rotation.cosine,rotation.sine,aspect,t.texture.timestamp)
                 glUseProgram(program); glBindVertexArray(vao)

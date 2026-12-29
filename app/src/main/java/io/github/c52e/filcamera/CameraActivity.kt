@@ -285,6 +285,8 @@ class CameraActivity: ComponentActivity() {
                         Switch(checked=autoSaveToGallery,onCheckedChange=null)
                     }
                     Text(tr(if(autoSaveToGallery) Texts.string.original_storage_notice else Texts.string.app_only_storage_notice),color=Muted)
+                    Spacer(Modifier.height(16.dp))
+                    GuideSettings(model.preferences)
                     TextButton(onClick={page="library";panel=""}) {Text(tr(Texts.string.open_photo_library))}
                     TextButton(onClick={panel="license"}) {Text(tr(Texts.string.open_source_licenses_and_attribution))}
                     TextButton(onClick={panel="diagnostics"}) {Text(tr(Texts.string.diagnostic_details))}
@@ -373,7 +375,14 @@ private fun Modifier.clipRounded()=this.then(Modifier.background(Color(0xff25272
         .semantics {contentDescription=tr(Texts.string.viewfinder_tap_to_focus_and_meter);onClick(tr(Texts.string.focus_and_meter_at_center)) {
             view?.let {model.camera.tapFocus(it.width*.5f,it.height*.5f)};true
         }}.pointerInput(model) {detectTapGestures {model.camera.tapFocus(it.x,it.y)}}) {
-        if(showing) key(resumeGeneration) {AndroidView(factory={model.camera.createPreview(it,rotation(context)).also {created->view=created}},modifier=Modifier.fillMaxSize(),update={it.displayRotationDegrees=rotation(context)})}
+        if(showing) key(resumeGeneration) {
+            var aspect by remember {mutableFloatStateOf(0f)}
+            AndroidView(factory={model.camera.createPreview(it,rotation(context)).also {created->
+                view=created
+                created.onImageAspectChanged={aspect=it}
+            }},modifier=Modifier.fillMaxSize(),update={it.displayRotationDegrees=rotation(context)})
+            ViewfinderGuides(model.preferences,aspect)
+        }
         focus?.let {marker->
             val color=when(marker.status.phase) {
                 io.github.c52e.filcamera.camera.FocusPhase.FOCUSED->Color(0xff9ddeac)
