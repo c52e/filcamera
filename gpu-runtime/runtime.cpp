@@ -1,4 +1,5 @@
 #include "runtime.h"
+#include "../app/native/engine/runtime/memory_budget.h"
 #include <cstdio>
 #include <atomic>
 #include <memory>
@@ -9,7 +10,17 @@
 #include <chrono>
 #include <algorithm>
 
+namespace spk::memory {
+extern "C" MemoryBudget* fc_process_memory_budget() noexcept {
+    static MemoryBudget budget;
+    return &budget;
+}
+}
 namespace {
+struct ImageAllocation : FcSurface {
+    spk::memory::MemoryReservation charge;
+    VkCommandBuffer transition{};
+};
 struct Owner {
     struct Timer {VkCommandPool pool{};VkQueryPool query{};bool pending=false;};
     FcGpuContext gpu{};
@@ -18,11 +29,28 @@ struct Owner {
     std::unordered_map<VkDeviceMemory,uint64_t> allocations;
     uint64_t allocated=0;
     std::unordered_map<VkCommandBuffer,Timer> timers;
+    // Small bounded cache, scoped to this worker and device. Only completed
+    // synchronous leases enter it. Trim on incompatible requests or shutdown.
+    std::vector<FcSurface*> idle;
+    std::vector<ImageAllocation*> uninitialized;
+    uint64_t cached=0;
+    void destroy(FcSurface* p) {
+        vkDestroyImageView(gpu.device,p->view,nullptr);
+        vkDestroyImage(gpu.device,p->image,nullptr);
+        fc_vkFreeMemory(gpu.device,p->memory,nullptr);
+        auto* allocation=static_cast<ImageAllocation*>(p);
+        uninitialized.erase(std::remove(uninitialized.begin(),uninitialized.end(),allocation),uninitialized.end());
+        delete allocation;
+    }
+    void trim() {
+        for(auto* p:idle) destroy(p);
+        idle.clear();cached=0;
+    }
     ~Owner() {
         if(gpu.device) {
             vkDeviceWaitIdle(gpu.device);
             for(auto& entry:timers) if(entry.second.query) vkDestroyQueryPool(gpu.device,entry.second.query,nullptr);
-            for(const auto& entry:images) {const auto& image=entry.second;if(image.mapped) vkUnmapMemory(gpu.device,image.memory);vkDestroyBuffer(gpu.device,image.buffer,nullptr);vkFreeMemory(gpu.device,image.memory,nullptr);}
+            trim();for(const auto& entry:images) destroy(entry.second.surface);
             vkDestroyDevice(gpu.device,nullptr);
         }
         if(gpu.instance) vkDestroyInstance(gpu.instance,nullptr);
@@ -32,8 +60,9 @@ thread_local std::unique_ptr<Owner> owner;
 thread_local std::string error;
 thread_local FcGpuTransfers transfers{};
 thread_local bool memoryFailed=false;
+thread_local bool limitRangeForTest=false;
 thread_local uint32_t optimizations=FC_GPU_DEFAULT_MASK;
-thread_local int storageMode=-1;
+thread_local int storageMode=FC_DENSITY_AUTO;
 thread_local bool relaxedMath=true;
 thread_local uint32_t groupSize=256,rawGroupX=16,rawGroupY=8;
 std::atomic<uint64_t> next{1};
@@ -53,10 +82,23 @@ bool systemMemoryLow() noexcept {
     return low; // If counters cannot be read, rely on actual allocation results.
 }
 }
+extern "C" void fc_gpu_test_range(bool enabled) noexcept {limitRangeForTest=enabled;}
+extern "C" void fc_vkUpdateDescriptorSets(VkDevice d,uint32_t count,const VkWriteDescriptorSet* writes,
+                                          uint32_t copies,const VkCopyDescriptorSet* src) noexcept {
+    for(uint32_t i=0;i<count;i++) {
+        const auto& w=writes[i];
+        if(w.descriptorType!=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) continue;
+        for(uint32_t j=0;j<w.descriptorCount;j++)
+            transfers.largestBufferRange=std::max<uint64_t>(transfers.largestBufferRange,w.pBufferInfo[j].range);
+    }
+    vkUpdateDescriptorSets(d,count,writes,copies,src);
+}
 extern "C" void fc_gpu_clear_memory_error() noexcept {memoryFailed=false;}
 extern "C" bool fc_gpu_memory_failed() noexcept {return memoryFailed;}
-extern "C" int fc_gpu_storage() noexcept {return storageMode;}
-extern "C" int fc_gpu_selected_storage() noexcept {return storageMode==-1?(owner && owner->gpu.storage16?1:0):storageMode;}
+extern "C" int fc_gpu_selected_storage(uint32_t width,uint32_t height) noexcept {
+    if(storageMode!=FC_DENSITY_AUTO) return storageMode;
+    return owner?owner->gpu.selectDensity(width,height):FC_DENSITY_UNSUPPORTED;
+}
 extern "C" void fc_gpu_set_storage(int mode) noexcept {storageMode=mode;}
 extern "C" bool fc_gpu_relaxed() noexcept {return relaxedMath;}
 extern "C" void fc_gpu_set_relaxed(bool enabled) noexcept {relaxedMath=enabled;}
@@ -85,20 +127,25 @@ extern "C" FcGpuContext* fc_gpu_acquire() noexcept {
             }
             if(!g.physical) throw std::runtime_error("No Vulkan compute queue");
             vkGetPhysicalDeviceProperties(g.physical,&g.properties);vkGetPhysicalDeviceMemoryProperties(g.physical,&g.memory);
+            if(limitRangeForTest) g.properties.limits.maxStorageBufferRange=std::min(g.properties.limits.maxStorageBufferRange,128u<<20);
             float priority=1;VkDeviceQueueCreateInfo q{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};q.queueFamilyIndex=g.family;q.queueCount=1;q.pQueuePriorities=&priority;
             VkDeviceCreateInfo ci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};ci.queueCreateInfoCount=1;ci.pQueueCreateInfos=&q;
-            VkPhysicalDevice16BitStorageFeatures storage{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES};
-            VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};features.pNext=&storage;
-            vkGetPhysicalDeviceFeatures2(g.physical,&features);
-            g.storage16=storage.storageBuffer16BitAccess;
-            storage.uniformAndStorageBuffer16BitAccess=VK_FALSE;storage.storagePushConstant16=VK_FALSE;storage.storageInputOutput16=VK_FALSE;
-            ci.pNext=&storage;
-            VkPhysicalDeviceFeatures enabled{};enabled.shaderStorageImageExtendedFormats=features.features.shaderStorageImageExtendedFormats;ci.pEnabledFeatures=&enabled;
-            VkFormatProperties format{};vkGetPhysicalDeviceFormatProperties(g.physical,VK_FORMAT_R16_SFLOAT,&format);
-            VkImageFormatProperties image{};
-            g.r16Image=enabled.shaderStorageImageExtendedFormats &&
-                (format.optimalTilingFeatures&(VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT|VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT))==(VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT|VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) &&
-                vkGetPhysicalDeviceImageFormatProperties(g.physical,VK_FORMAT_R16_SFLOAT,VK_IMAGE_TYPE_2D,VK_IMAGE_TILING_OPTIMAL,VK_IMAGE_USAGE_STORAGE_BIT|VK_IMAGE_USAGE_SAMPLED_BIT,0,&image)==VK_SUCCESS && image.maxArrayLayers>=9;
+            VkPhysicalDeviceFeatures available{};
+            vkGetPhysicalDeviceFeatures(g.physical,&available);
+            VkPhysicalDeviceFeatures enabled{};enabled.shaderStorageImageExtendedFormats=available.shaderStorageImageExtendedFormats;ci.pEnabledFeatures=&enabled;
+            auto densityLimits=[&](VkFormat format) {
+                VkFormatProperties props{};
+                vkGetPhysicalDeviceFormatProperties(g.physical,format,&props);
+                constexpr auto required=VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT|VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+                VkImageFormatProperties limits{};
+                if((props.optimalTilingFeatures&required)!=required ||
+                   vkGetPhysicalDeviceImageFormatProperties(g.physical,format,VK_IMAGE_TYPE_2D,VK_IMAGE_TILING_OPTIMAL,
+                       VK_IMAGE_USAGE_STORAGE_BIT|VK_IMAGE_USAGE_SAMPLED_BIT,0,&limits)!=VK_SUCCESS)
+                    return VkImageFormatProperties{};
+                return limits;
+            };
+            if(enabled.shaderStorageImageExtendedFormats) g.density16=densityLimits(VK_FORMAT_R16_SFLOAT);
+            g.density32=densityLimits(VK_FORMAT_R32_SFLOAT);
             check(vkCreateDevice(g.physical,&ci,nullptr,&g.device),"create shared Vulkan device");vkGetDeviceQueue(g.device,g.family,0,&g.queue);
             owner=std::move(o);
         }
@@ -113,7 +160,7 @@ extern "C" void fc_gpu_release(FcGpuContext* g) noexcept {
 extern "C" const char* fc_gpu_error() noexcept {return error.c_str();}
 extern "C" uint64_t fc_gpu_adopt(FcGpuContext* g,const FcGpuImage* image) noexcept {
     try {
-        if(!owner || g!=&owner->gpu || !image || !image->buffer || !image->memory || !image->width || !image->height || image->color!=1 ||
+        if(!owner || g!=&owner->gpu || !image || !image->surface || image->surface->layers!=3 || image->surface->width!=image->width || image->surface->height!=image->height || !image->width || !image->height || image->color!=1 ||
            uint64_t(image->width)*image->height>FC_MAX_PIXELS || image->bytes!=uint64_t(image->width)*image->height*12)
             throw std::runtime_error("Invalid GPU image adoption");
         const auto id=next.fetch_add(1);if(!id) throw std::runtime_error("GPU image identifier exhausted");
@@ -130,8 +177,7 @@ extern "C" bool fc_gpu_drop(uint64_t id) noexcept {
     if(!owner) return false;const auto it=owner->images.find(id);if(it==owner->images.end()) return false;
     auto g=&owner->gpu;const auto image=it->second;
     vkDeviceWaitIdle(g->device);
-    if(image.mapped) vkUnmapMemory(g->device,image.memory);
-    vkDestroyBuffer(g->device,image.buffer,nullptr);fc_vkFreeMemory(g->device,image.memory,nullptr);
+    fc_surface_put(g,image.surface);
     owner->images.erase(it);fc_gpu_release(g);return true;
 }
 extern "C" uint64_t fc_gpu_live_images() noexcept {return owner?owner->images.size():0;}
@@ -178,6 +224,19 @@ extern "C" void fc_vkDestroyCommandPool(VkDevice d,VkCommandPool pool,const VkAl
 }
 extern "C" VkResult fc_vkBeginCommandBuffer(VkCommandBuffer command,const VkCommandBufferBeginInfo* info) noexcept {
     auto result=vkBeginCommandBuffer(command,info);if(result!=VK_SUCCESS || !owner) return result;
+    // This worker serializes primary command buffers on a single queue. Attach
+    // new layouts to its next recording, including transfer-only first uses.
+    // A discarded recording must not make the image look initialized.
+    for(auto* p:owner->uninitialized) {
+        VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        b.image=p->image;b.oldLayout=VK_IMAGE_LAYOUT_UNDEFINED;b.newLayout=VK_IMAGE_LAYOUT_GENERAL;
+        b.srcQueueFamilyIndex=b.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;
+        b.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,p->layers};
+        b.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_TRANSFER_READ_BIT|VK_ACCESS_TRANSFER_WRITE_BIT;
+        vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,nullptr,0,nullptr,1,&b);
+        p->transition=command;
+    }
     auto it=owner->timers.find(command);if(it==owner->timers.end()) return result;
     auto& t=it->second;
     if(!t.query) {VkQueryPoolCreateInfo ci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};ci.queryType=VK_QUERY_TYPE_TIMESTAMP;ci.queryCount=2;if(vkCreateQueryPool(owner->gpu.device,&ci,nullptr,&t.query)!=VK_SUCCESS) return result;}
@@ -195,13 +254,18 @@ extern "C" void fc_vkCmdDispatch(VkCommandBuffer cmd,uint32_t x,uint32_t y,uint3
 extern "C" VkResult fc_vkQueueSubmit(VkQueue q,uint32_t n,const VkSubmitInfo* info,VkFence fence) noexcept {
     ++transfers.submitCount;auto result=vkQueueSubmit(q,n,info,fence);
     if(result==VK_SUCCESS && owner) for(uint32_t i=0;i<n;++i) for(uint32_t j=0;j<info[i].commandBufferCount;++j) {
-        auto it=owner->timers.find(info[i].pCommandBuffers[j]);if(it!=owner->timers.end()) it->second.pending=true;
+        const auto command=info[i].pCommandBuffers[j];
+        auto& pending=owner->uninitialized;
+        pending.erase(std::remove_if(pending.begin(),pending.end(),
+            [command](auto* p){return p->transition==command;}),pending.end());
+        auto it=owner->timers.find(command);if(it!=owner->timers.end()) it->second.pending=true;
     }
     return result;
 }
 extern "C" VkResult fc_vkAllocateMemory(VkDevice d,const VkMemoryAllocateInfo* info,const VkAllocationCallbacks* callbacks,VkDeviceMemory* memory) noexcept {
     if(systemMemoryLow()) {
-        memoryFailed=true;*memory=VK_NULL_HANDLE;return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        if(owner && !owner->idle.empty()) owner->trim();
+        if(systemMemoryLow()) {memoryFailed=true;*memory=VK_NULL_HANDLE;return VK_ERROR_OUT_OF_DEVICE_MEMORY;}
     }
     const auto result=vkAllocateMemory(d,info,callbacks,memory);
     if(result==VK_ERROR_OUT_OF_HOST_MEMORY || result==VK_ERROR_OUT_OF_DEVICE_MEMORY) memoryFailed=true;
@@ -236,21 +300,130 @@ extern "C" void fc_gpu_count(FcTransferKind kind,uint64_t bytes) noexcept {
         case FC_DEVICE_COPY:transfers.deviceCopy+=bytes;break;
     }
 }
-extern "C" bool fc_gpu_copy(FcGpuContext* g,VkBuffer src,VkBuffer dst,uint64_t bytes) noexcept {
+// Synchronous boundaries for cache snapshots and
+// explicit CPU input/output only. GPU stages share the view directly.
+template<class Record>
+static bool submitSurface(FcGpuContext* g,Record record) noexcept {
     VkCommandPool pool{};VkFence fence{};bool success=false;
     try {
-        if(!owner || g!=&owner->gpu || !src || !dst || !bytes) throw std::runtime_error("Invalid GPU copy");
+        if(!owner || g!=&owner->gpu) throw std::runtime_error("Invalid GPU copy");
         VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};pi.queueFamilyIndex=g->family;check(vkCreateCommandPool(g->device,&pi,nullptr,&pool),"copy command pool");
         VkCommandBuffer cmd{};VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};ai.commandPool=pool;ai.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY;ai.commandBufferCount=1;check(fc_vkAllocateCommandBuffers(g->device,&ai,&cmd),"copy command");
         VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};check(vkCreateFence(g->device,&fi,nullptr,&fence),"copy fence");
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};bi.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;check(fc_vkBeginCommandBuffer(cmd,&bi),"begin copy");
-        VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};barrier.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_TRANSFER_WRITE_BIT|VK_ACCESS_HOST_WRITE_BIT;barrier.dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT;
+        VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};barrier.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_TRANSFER_WRITE_BIT|VK_ACCESS_HOST_WRITE_BIT;barrier.dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT|VK_ACCESS_TRANSFER_WRITE_BIT;
         vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_TRANSFER_BIT|VK_PIPELINE_STAGE_HOST_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,1,&barrier,0,nullptr,0,nullptr);
-        VkBufferCopy region{0,0,bytes};vkCmdCopyBuffer(cmd,src,dst,1,&region);
-        barrier.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;barrier.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_TRANSFER_READ_BIT;
-        vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_TRANSFER_BIT,0,1,&barrier,0,nullptr,0,nullptr);
+        record(cmd);
+        barrier.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;barrier.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_TRANSFER_READ_BIT|VK_ACCESS_HOST_READ_BIT;
+        vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_TRANSFER_BIT|VK_PIPELINE_STAGE_HOST_BIT,0,1,&barrier,0,nullptr,0,nullptr);
         check(fc_vkEndCommandBuffer(cmd),"end copy");VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};si.commandBufferCount=1;si.pCommandBuffers=&cmd;check(fc_vkQueueSubmit(g->queue,1,&si,fence),"submit copy");check(fc_vkWaitForFences(g->device,1,&fence,VK_TRUE,UINT64_MAX),"wait copy");success=true;
     } catch(const std::exception& e) {error=e.what();} catch(...) {error="GPU copy failed";}
     if(!success && g && g->device) fc_vkDeviceWaitIdle(g->device);
-    if(fence) vkDestroyFence(g->device,fence,nullptr);if(pool) fc_vkDestroyCommandPool(g->device,pool,nullptr);if(success) fc_gpu_count(FC_DEVICE_COPY,bytes);return success;
+    if(fence) vkDestroyFence(g->device,fence,nullptr);if(pool) fc_vkDestroyCommandPool(g->device,pool,nullptr);return success;
+}
+
+// The allocation owns its budget charge through checkout, pooling and reuse.
+static FcSurface* createArray(FcGpuContext* g,uint32_t w,uint32_t h,uint32_t layers,
+                              VkFormat format,VkImageUsageFlags usage) {
+    auto* p=new ImageAllocation{};
+    try {
+        p->width=w;p->height=h;p->layers=layers;
+        VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        ci.imageType=VK_IMAGE_TYPE_2D;ci.format=format;ci.extent={w,h,1};
+        ci.mipLevels=1;ci.arrayLayers=layers;ci.samples=VK_SAMPLE_COUNT_1_BIT;
+        ci.tiling=VK_IMAGE_TILING_OPTIMAL;ci.usage=usage;
+        check(vkCreateImage(g->device,&ci,nullptr,&p->image),"create array image");
+        VkMemoryRequirements req;vkGetImageMemoryRequirements(g->device,p->image,&req);
+        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};ai.allocationSize=req.size;
+        ai.memoryTypeIndex=UINT32_MAX;
+        for(uint32_t i=0;i<g->memory.memoryTypeCount;i++) {
+            if(!(req.memoryTypeBits&(1u<<i))) continue;
+            const auto flags=g->memory.memoryTypes[i].propertyFlags;
+            if(!(flags&VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) continue;
+            ai.memoryTypeIndex=i;if(!(flags&VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) break;
+        }
+        if(ai.memoryTypeIndex==UINT32_MAX) throw std::runtime_error("No device-local array memory");
+        using namespace spk::memory;
+        auto reserve=[&] {return process_memory_budget().try_reserve(req.size,MemoryDomain::GpuDevice,MemoryStage::Gpu);};
+        p->charge=reserve();
+        if(!p->charge && !owner->idle.empty()) {
+            owner->trim();
+            p->charge=reserve();
+        }
+        if(!p->charge) {memoryFailed=true;throw std::runtime_error("GPU image memory budget exceeded");}
+        check(fc_vkAllocateMemory(g->device,&ai,nullptr,&p->memory),"allocate array image");p->allocated=req.size;
+        check(vkBindImageMemory(g->device,p->image,p->memory,0),"bind array image");
+        VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        vi.image=p->image;vi.viewType=VK_IMAGE_VIEW_TYPE_2D_ARRAY;vi.format=ci.format;
+        vi.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,layers};
+        check(vkCreateImageView(g->device,&vi,nullptr,&p->view),"create array image view");
+        owner->uninitialized.push_back(p);
+        return p;
+    } catch(...) {owner->destroy(p);throw;}
+}
+extern "C" FcSurface* fc_density_create(FcGpuContext* g,uint32_t w,uint32_t h,int mode) noexcept {
+    if(!owner || g!=&owner->gpu || !g->supportsDensity(mode,w,h) || uint64_t(w)*h>FC_MAX_PIXELS) {
+        error="Density format or dimensions unsupported";return nullptr;
+    }
+    try {
+        return createArray(g,w,h,9,mode==FC_DENSITY_R16F?VK_FORMAT_R16_SFLOAT:VK_FORMAT_R32_SFLOAT,
+                           VK_IMAGE_USAGE_STORAGE_BIT|VK_IMAGE_USAGE_SAMPLED_BIT);
+    } catch(const std::exception& e) {error=e.what();return nullptr;}
+}
+extern "C" FcSurface* fc_surface_get(FcGpuContext* g,uint32_t w,uint32_t h,uint32_t layers) noexcept {
+    if(!owner || g!=&owner->gpu || !w || !h || (layers!=2 && layers!=3)) {error="Invalid surface request";return nullptr;}
+    try {
+        for(auto it=owner->idle.begin();it!=owner->idle.end();++it) {
+            auto* entry=*it;
+            if(entry->width==w && entry->height==h && entry->layers==layers) {
+                owner->idle.erase(it);owner->cached-=entry->allocated;++transfers.surfaceReuses;return entry;
+            }
+        }
+        owner->trim();
+        constexpr auto usage=VK_IMAGE_USAGE_STORAGE_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        VkImageFormatProperties limits{};
+        check(vkGetPhysicalDeviceImageFormatProperties(g->physical,VK_FORMAT_R32_SFLOAT,VK_IMAGE_TYPE_2D,
+            VK_IMAGE_TILING_OPTIMAL,usage,0,&limits),"R32F storage image support");
+        if(w>limits.maxExtent.width || h>limits.maxExtent.height || layers>limits.maxArrayLayers ||
+           uint64_t(w)*h*layers*4>limits.maxResourceSize) throw std::runtime_error("R32F image dimensions exceed device limits");
+        return createArray(g,w,h,layers,VK_FORMAT_R32_SFLOAT,usage);
+    } catch(const std::exception& e) {error=e.what();return nullptr;}
+}
+extern "C" void fc_surface_put(FcGpuContext* g,FcSurface* p) noexcept {
+    if(!p || !owner || g!=&owner->gpu) return;
+    if(p->layers!=9 && owner->idle.size()<3 && owner->cached+p->allocated<=256ull*1024*1024) {
+        try {owner->idle.push_back(p);owner->cached+=p->allocated;return;} catch(...) {}
+    }
+    owner->destroy(p);
+}
+extern "C" bool fc_surface_copy(FcGpuContext* g,const FcSurface* src,FcSurface* dst) noexcept {
+    if(!src || !dst || src->width!=dst->width || src->height!=dst->height || src->layers!=dst->layers) return false;
+    if(src==dst) return true;
+    const bool ok=submitSurface(g,[&](VkCommandBuffer cmd) {
+        VkImageCopy region{};region.srcSubresource=region.dstSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,src->layers};
+        region.extent={src->width,src->height,1};
+        vkCmdCopyImage(cmd,src->image,VK_IMAGE_LAYOUT_GENERAL,dst->image,VK_IMAGE_LAYOUT_GENERAL,1,&region);
+    });
+    if(ok) fc_gpu_count(FC_DEVICE_COPY,uint64_t(src->width)*src->height*src->layers*4);
+    return ok;
+}
+// The explicit CPU interface transfers only. No storage descriptor spans
+// the interleaved host frame, even when it is larger than the range limit.
+#include "compute.h"
+extern "C" bool fc_surface_transfer(FcGpuContext* g,FcSurface* p,void* data,bool upload) noexcept {
+    if(!g || !p || !data) return false;
+    try {
+        const size_t pixels=size_t(p->width)*p->height;
+        fc::Buffer staging(g,pixels*p->layers*4,true,true);
+        auto* linear=static_cast<float*>(data);
+        auto* planes=static_cast<float*>(staging.mapped);
+        if(upload) for(size_t i=0;i<pixels;i++) for(uint32_t c=0;c<p->layers;c++) planes[c*pixels+i]=linear[i*p->layers+c];
+        if(!submitSurface(g,[&](VkCommandBuffer cmd) {
+            VkBufferImageCopy r{};r.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,p->layers};r.imageExtent={p->width,p->height,1};
+            if(upload) vkCmdCopyBufferToImage(cmd,staging.buffer,p->image,VK_IMAGE_LAYOUT_GENERAL,1,&r);
+            else vkCmdCopyImageToBuffer(cmd,p->image,VK_IMAGE_LAYOUT_GENERAL,staging.buffer,1,&r);
+        })) return false;
+        if(!upload) for(size_t i=0;i<pixels;i++) for(uint32_t c=0;c<p->layers;c++) linear[i*p->layers+c]=planes[c*pixels+i];
+        return true;
+    } catch(const std::exception& e) {error=e.what();return false;}
 }

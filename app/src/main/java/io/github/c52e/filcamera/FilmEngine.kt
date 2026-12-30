@@ -18,6 +18,7 @@ object FilmEngine {
     external fun testGpuFailure(enabled: Boolean)
     external fun testResidentEngine(enabled: Boolean)
     external fun testOptimizations(mask: Int)
+    external fun testLimitedRange(enabled: Boolean)
     external fun testStorage(mode: Int)
     external fun testStorageCapabilities(): Int
     external fun testDensityGuards(): Int

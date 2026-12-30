@@ -124,7 +124,10 @@ extern "C" JNIEXPORT jstring JNICALL Java_io_github_c52e_filcamera_FilmEngine_ba
         if(!context || context->assets!=a.bytes){context.reset();context=std::make_unique<Context>(a.bytes);}
         context->gpu.configureFilmCache(nullptr);
         auto p=modelParams(context->engine.get(),ev,compensatePrint,false,gamma,printEv,contrast,magenta,yellow,f.bytes,paper.bytes);
-        spk_image input{grid.data(),845,325,SPK_CS_PROPHOTO},out{};
+        constexpr int gridWidth=n*13;
+        static_assert(count%gridWidth==0);
+        spk_image input{grid.data(),gridWidth,count/gridWidth,SPK_CS_PROPHOTO},out{};
+        context->gpu.frameWidth=input.width;
         struct Release {spk_image* image;~Release(){spk_image_free(image);}} release{&out};
         const auto renderStart=std::chrono::steady_clock::now();
         spk::LabRenderReport report;
@@ -132,7 +135,7 @@ extern "C" JNIEXPORT jstring JNICALL Java_io_github_c52e_filcamera_FilmEngine_ba
         const double renderMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-renderStart).count();
         if(status==SPK_ERR_CANCELLED || bakeCancelled(&id)) { context.reset();return env->NewStringUTF("{\"cancelled\":true}"); }
         if(status==SPK_ERR_OOM) throw std::bad_alloc();
-        if(status!=SPK_OK || !out.data || out.width!=845 || out.height!=325) throw std::runtime_error("LUT render failed");
+        if(status!=SPK_OK || !out.data || out.width!=input.width || out.height!=input.height) throw std::runtime_error("LUT render failed");
         std::vector<uint16_t> table(count*4);
         for(int i=0;i<count;i++) {
             if((i%4096)==0 && bakeCancelled(&id)) {context.reset();return env->NewStringUTF("{\"cancelled\":true}");}
@@ -183,12 +186,11 @@ extern "C" JNIEXPORT void JNICALL Java_io_github_c52e_filcamera_FilmEngine_testR
     if(enabled) setenv("FILMCAMERA_RESIDENT_TEST","1",1);else unsetenv("FILMCAMERA_RESIDENT_TEST");
 }
 extern "C" JNIEXPORT void JNICALL Java_io_github_c52e_filcamera_FilmEngine_testOptimizations(JNIEnv*,jobject,jint mask){fc_gpu_set_optimizations(uint32_t(mask));}
+extern "C" JNIEXPORT void JNICALL Java_io_github_c52e_filcamera_FilmEngine_testLimitedRange(JNIEnv*,jobject,jboolean enabled){fc_gpu_test_range(enabled);}
 extern "C" JNIEXPORT void JNICALL Java_io_github_c52e_filcamera_FilmEngine_testStorage(JNIEnv*,jobject,jint mode){fc_gpu_set_storage(mode);}
 extern "C" JNIEXPORT jint JNICALL Java_io_github_c52e_filcamera_FilmEngine_testStorageCapabilities(JNIEnv*,jobject){
-    auto* g=fc_gpu_acquire();if(!g) return 0;int bits=1|(g->storage16?2:0);
-#ifdef SPK_STORAGE_PROBES
-    if(g->r16Image) bits|=4;
-#endif
+    auto* g=fc_gpu_acquire();if(!g) return 0;int bits=0;
+    for(int mode:{FC_DENSITY_R32F,FC_DENSITY_R16F}) if(g->supportsDensity(mode,16,16)) bits|=1<<mode;
     fc_gpu_release(g);return bits;
 }
 extern "C" JNIEXPORT void JNICALL Java_io_github_c52e_filcamera_FilmEngine_testRelaxed(JNIEnv*,jobject,jboolean enabled){fc_gpu_set_relaxed(enabled);}
@@ -196,22 +198,50 @@ extern "C" JNIEXPORT jint JNICALL Java_io_github_c52e_filcamera_FilmEngine_testD
     auto* g=fc_gpu_acquire();if(!g) {env->ThrowNew(env->FindClass("java/lang/IllegalStateException"),fc_gpu_error());return 0;}
     int rejected=0;
     try {
-        fc::Buffer frame(g,16*16*12,false);
-        for(int mode=0;mode<=(g->storage16?1:0);++mode) {
+        auto frame=fc::surface(g,16,16);
+        if(!frame) throw std::runtime_error(fc_gpu_error());
+        // A returned surface keeps its charge. Reacquiring it must not charge twice.
+        auto deviceBytes=[] {
+            const auto snapshot=spk::memory::process_memory_budget().snapshot();
+            return snapshot.domains[size_t(spk::memory::MemoryDomain::GpuDevice)].current_bytes;
+        };
+        const auto charged=deviceBytes();
+        const auto allocation=frame->allocated;
+        const auto reuses=fc_gpu_counts().surfaceReuses;
+        frame.reset();
+        if(charged<allocation || deviceBytes()!=charged) throw std::runtime_error("Pooled surface not charged");
+        frame=fc::surface(g,16,16);
+        if(!frame || fc_gpu_counts().surfaceReuses!=reuses+1 || deviceBytes()!=charged)
+            throw std::runtime_error("Pooled surface charged twice or not reused");
+        // Exercise automatic fallback without needing a second physical device.
+        FcGpuContext limits{};
+        limits.density16.maxExtent=limits.density32.maxExtent={32,32,1};
+        limits.density16.maxArrayLayers=limits.density32.maxArrayLayers=9;
+        limits.density16.maxResourceSize=16*16*9*2;
+        limits.density32.maxResourceSize=32*32*9*4;
+        if(limits.selectDensity(16,16)!=FC_DENSITY_R16F || limits.selectDensity(17,16)!=FC_DENSITY_R32F ||
+           limits.selectDensity(33,16)!=FC_DENSITY_UNSUPPORTED) throw std::runtime_error("Density capacity selection failed");
+        limits.density16.maxExtent.width=15;
+        if(limits.selectDensity(16,16)!=FC_DENSITY_R32F) throw std::runtime_error("Density extent selection failed");
+        limits.density32.maxArrayLayers=8;
+        if(limits.selectDensity(16,16)!=FC_DENSITY_UNSUPPORTED) throw std::runtime_error("Density layer limit ignored");
+        for(int mode:{FC_DENSITY_R32F,FC_DENSITY_R16F}) {
+            if(!g->supportsDensity(mode,16,16)) continue;
             spk::gpu::DensityStorage plane(g,16,16,mode);
             const auto view=plane.view();
-            if(view.owner!=g || view.layers!=9 || view.kind!=FC_GPU_BUFFER || view.element!=(mode?FC_GPU_F16:FC_GPU_F32)) throw std::runtime_error("Density resource identity mismatch");
+            if(view.owner!=g || view.layers!=9 || !view.image || view.element!=(mode==FC_DENSITY_R16F?FC_GPU_F16:FC_GPU_F32)) throw std::runtime_error("Density resource identity mismatch");
             float params[17]{},table[4]{};
-            auto reject=[&](FcGpuBufferView input) {
+            auto reject=[&](FcSurfaceView input) {
                 try {plane.layers(input,table,4,params,sizeof(params));}
                 catch(const std::runtime_error&) {++rejected;return;}
                 throw std::runtime_error("Invalid density view accepted");
             };
-            reject({g,frame.buffer,frame.bytes,FC_GPU_F16});
-            reject({nullptr,frame.buffer,frame.bytes});
-            reject({g,frame.buffer,4});
-            try {plane.sample({g,frame.buffer,frame.bytes},table,4,params,36);throw std::logic_error("Uninitialized density accepted");}
-            catch(const std::runtime_error&) {++rejected;}
+            reject({g,frame.get(),16*16*12,FC_GPU_F16});
+            reject({nullptr,frame.get(),16*16*12});
+            reject({g,frame.get(),4});
+            try {plane.sample({g,frame.get(),16*16*12},table,4,params,10*sizeof(uint32_t));}
+            catch(const std::logic_error&) {++rejected;continue;}
+            throw std::runtime_error("Uninitialized density accepted");
         }
     } catch(const std::exception& e) {env->ThrowNew(env->FindClass("java/lang/IllegalStateException"),e.what());}
     fc_gpu_release(g);return rejected;
@@ -236,8 +266,7 @@ extern "C" JNIEXPORT jstring JNICALL Java_io_github_c52e_filcamera_FilmEngine_re
         const FcGpuImage* deviceInput=gpuImage?fc_gpu_image(uint64_t(gpuImage),nullptr):nullptr;
         if(gpuImage && (!deviceInput || deviceInput->width!=uint32_t(width) || deviceInput->height!=uint32_t(height) || deviceInput->color!=1))
             throw std::runtime_error("Invalid GPU ProPhoto image handle or shape");
-        if(deviceInput) pixels=static_cast<float*>(deviceInput->mapped);
-        else {
+        if(!deviceInput) {
             pixels=memoryInput?static_cast<float*>(env->GetDirectBufferAddress(memoryInput)):nullptr;
             if(!pixels || env->GetDirectBufferCapacity(memoryInput)!=jlong(count*sizeof(float)))
                 throw std::runtime_error("ProPhoto input requires exact-sized direct buffer");
@@ -254,6 +283,7 @@ extern "C" JNIEXPORT jstring JNICALL Java_io_github_c52e_filcamera_FilmEngine_re
             ~PackedScope(){gpu.rgbaTarget=nullptr;gpu.rgbaReady=false;gpu.inputImage=0;gpu.captureEv=0;}
         } packedScope(context->gpu,packed);
         context->gpu.inputImage=uint64_t(gpuImage);
+        context->gpu.frameWidth=width;
         context->gpu.captureEv=captureEv;
         auto p=modelParams(context->engine.get(),ev,compensatePrint,true,gamma,printEv,contrast,magenta,yellow,f.bytes,paper.bytes);
         if(seed<0 || seed>0xffffffffLL) throw std::runtime_error("Invalid grain seed");
@@ -291,16 +321,21 @@ extern "C" JNIEXPORT jstring JNICALL Java_io_github_c52e_filcamera_FilmEngine_re
         // Every variable consumed before paper exposure belongs here, including
         // the fixed-seed grain realisation and the numerical execution policy.
         // Immutable source identity also covers RAW calibration, WB and framing.
+        // CPU inputs may not have opened the worker's Vulkan context yet.
+        std::unique_ptr<FcGpuContext,decltype(&fc_gpu_release)> device(fc_gpu_acquire(),fc_gpu_release);
+        if(!device) throw std::runtime_error(fc_gpu_error());
         audit::FilmCacheKey filmKey;
         filmKey.inputImage=uint64_t(gpuImage);filmKey.width=uint32_t(width);filmKey.height=uint32_t(height);
         filmKey.seed=uint32_t(seed);filmKey.optimizations=fc_gpu_optimizations();filmKey.workgroup=fc_gpu_workgroup();
-        filmKey.storage=fc_gpu_selected_storage();filmKey.relaxed=fc_gpu_relaxed();
+        filmKey.storage=fc_gpu_selected_storage(width,height);filmKey.relaxed=fc_gpu_relaxed();
+        if(p.grain_active && !device->supportsDensity(filmKey.storage,width,height))
+            throw std::runtime_error("No supported grain density image for this resolution");
         filmKey.dirSpatial=dirSpatial;filmKey.filmDiffusionStrength=filmDiffusionStrength;
         filmKey.grainStrength=grainStrength;filmKey.halationStrength=halationStrength;
         filmKey.captureEv=captureEv;filmKey.exposure=ev;filmKey.gamma=gamma;filmKey.profile=f.bytes;
         context->gpu.configureFilmCache(cacheFilm && deviceInput && !p.scan_film?&filmKey:nullptr);
 
-        spk_image in{pixels,width,height,SPK_CS_PROPHOTO},out{};
+        spk_image in{pixels,width,height,SPK_CS_PROPHOTO,uint64_t(gpuImage)},out{};
         struct Release {spk_image* image;~Release(){spk_image_free(image);}} release{&out};
         auto start=std::chrono::steady_clock::now();
         spk::LabRenderReport report;
@@ -321,8 +356,9 @@ extern "C" JNIEXPORT jstring JNICALL Java_io_github_c52e_filcamera_FilmEngine_re
         if(spk_stage_timings_json(timings,sizeof(timings))>0) {result.pop_back();result+=",\"stageTimings\":";result+=timings;result+="}";}
         const auto transfers=fc_gpu_counts();
         result.pop_back();result+=",\"gpuTransfers\":{\"imageUploadBytes\":"+std::to_string(transfers.imageUpload)+
+            ",\"largestBufferRange\":"+std::to_string(transfers.largestBufferRange)+",\"surfaceReuses\":"+std::to_string(transfers.surfaceReuses)+
             ",\"optimizationMask\":"+std::to_string(fc_gpu_optimizations())+
-            ",\"storageMode\":"+std::to_string(fc_gpu_selected_storage())+",\"relaxedMath\":"+(fc_gpu_relaxed()?"true":"false")+
+            ",\"storageMode\":"+std::to_string(filmKey.storage)+",\"relaxedMath\":"+(fc_gpu_relaxed()?"true":"false")+
             ",\"workgroup\":"+std::to_string(fc_gpu_workgroup())+
             ",\"intermediateReadbackBytes\":"+std::to_string(transfers.intermediateReadback)+",\"outputReadbackBytes\":"+std::to_string(transfers.outputReadback)+
             ",\"statisticsReadbackBytes\":"+std::to_string(transfers.statisticsReadback)+",\"constantsUploadBytes\":"+std::to_string(transfers.constantsUpload)+

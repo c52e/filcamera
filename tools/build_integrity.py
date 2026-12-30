@@ -22,6 +22,7 @@ def verify_native():
     require_equal(current, film['spatialAdapters'], 'film native source')
     current_raw = {p.relative_to(ROOT).as_posix(): sha(p) for p in (ROOT / 'raw-vulkan').rglob('*') if p.is_file() and 'build' not in p.relative_to(ROOT / 'raw-vulkan').parts}
     current_raw.update({p.relative_to(ROOT).as_posix(): sha(p) for p in (ROOT / 'gpu-runtime').iterdir() if p.is_file()})
+    current_raw['app/native/engine/runtime/memory_budget.h'] = sha(ROOT / 'app/native/engine/runtime/memory_budget.h')
     require_equal(current_raw, raw['sources'], 'RAW/runtime source')
     for path, expected in [
         ('.build/package/jniLibs/arm64-v8a/libfilcamera_film.so', film['librarySha256']),

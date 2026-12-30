@@ -1131,6 +1131,8 @@ void preprocess_geometry(const spk_image* in, const spk_params* p,
     const bool geometry_noop =
         (p->crop == 0) &&
         (p->upscale_factor == 1.0f || p->upscale_factor == 0.0f);
+    if (!in->data && (!geometry_noop || !one_shot_render(p) ||
+        in->gpu_image!=audit::Session::current().inputImage)) throw std::runtime_error("Invalid resident image geometry");
     if (geometry_noop && one_shot_render(p)) {
         // Direct form: meter straight off the float32 frame (byte-identical EV —
         // see measure_auto_exposure_ev_f32) and let filming fold the gain into
@@ -1202,7 +1204,7 @@ bool supported_input_color_space(const char* value) noexcept {
 }
 
 bool valid_rgb_shape(const spk_image* image) noexcept {
-    if (!image || !image->data || image->width <= 0 || image->height <= 0) {
+    if (!image || (!image->data && image->gpu_image==0) || image->width <= 0 || image->height <= 0) {
         return false;
     }
     const auto pixels = static_cast<std::uint64_t>(image->width) *
@@ -2962,7 +2964,7 @@ spk_status run_print(spk_engine* eng, const spk_image* in, const spk_params* p,
             if (capability_passed && !pointwise_failed) {
                 const char* live_input_failure = nullptr;
                 try {
-                    if (pin.direct) {
+                    if (pin.direct && in->data) {
                         for (size_t i = 0; i < component_count; ++i) {
                             if (!std::isfinite(in->data[i])) {
                                 live_input_failure = "input_nonfinite";
@@ -3881,6 +3883,7 @@ spk_status spk_simulate_preview_cancellable(spk_engine* eng, const spk_image* in
     if (dh < 1) dh = 1;
 
     std::vector<float> small;
+    if(!in->data) return SPK_ERR_BAD_ARGS;
     downscale_bilinear(in->data, in->width, in->height, dw, dh, &small);
     if (cancellation_requested(cancel, cancel_user_data)) {
         return timing.finish(SPK_ERR_CANCELLED);
@@ -3978,7 +3981,7 @@ spk_status spk_meter_exposure_ev_cancellable(spk_engine* eng,
                                              spk_cancel_check cancel,
                                              void* cancel_user_data) {
     clear_last_error_message();
-    if (!eng || !p || !out_ev || !valid_rgb_shape(in)) return SPK_ERR_BAD_ARGS;
+    if (!eng || !p || !out_ev || !valid_rgb_shape(in) || !in->data) return SPK_ERR_BAD_ARGS;
     if (!supported_input_color_space(p->input_color_space)) return SPK_ERR_BAD_ARGS;
     if (cancellation_requested(cancel, cancel_user_data)) return SPK_ERR_CANCELLED;
 

@@ -30,9 +30,9 @@
 //     arithmetic that costs the IIR its accuracy also made the device and the
 //     host disagree about which channels are IIR-class;
 //   * the scatter core and the three tail Gaussians fold into ONE weighted
-//     sum ((1 - w) for the core, w * amp_k for the tails), so four device
-//     buffers cover the whole pass: source, sum, X-blurred, transposed;
-//   * buffers are packed float triples (3 x f32 per pixel), not vec4;
+//     sum ((1 - w) for the core, w * amp_k for the tails);
+//   * RGB uses three R32F image layers per surface; the final sweep
+//     can reuse the destination once its previous contents are dead;
 //   * a raw-domain bounce resolve (kOpBounceResolveRaw) with the engine's
 //     halation_renormalize flag: this engine keeps working on the linear
 //     irradiance after halation;
@@ -41,6 +41,8 @@
 // Numerics: f32 throughout (owner decision on #205). Output is tolerance-bounded
 // Fast GPU output, never Strict Exact CPU identity evidence.
 
+#extension GL_GOOGLE_include_directive : require
+#include "../../../../gpu-runtime/rgb.glsl"
 layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
 const uint kThreadsPerGroup = 256u;
 
@@ -115,22 +117,14 @@ uint rgbIndex(uint pixel) {
   return lo + hi;
 }
 
-// Packed float triples: element (pixel, channel) is at pixel * 3 + channel.
-layout(std430, binding = 0) readonly buffer Input0 {
-  float in0[];
-};
+// Logical RGB components: element (pixel, channel) is at pixel * 3 + channel.
+layout(r32f,binding=0) readonly uniform image2DArray in0;
 
-layout(std430, binding = 1) buffer Buffer1 {
-  float buf1[];
-};
+layout(r32f,binding=1)  uniform image2DArray buf1;
 
-layout(std430, binding = 2) readonly buffer Input2 {
-  float in2[];
-};
+layout(r32f,binding=2) readonly uniform image2DArray in2;
 
-layout(std430, binding = 3) buffer Buffer3 {
-  float buf3[];
-};
+layout(r32f,binding=3)  uniform image2DArray buf3;
 
 layout(std430, binding = 27) readonly buffer FrameFloats {
   float frameFloats[];
@@ -297,7 +291,7 @@ DF iirStep(Coeff B, Coeff p1, Coeff p2, Coeff p3, float x, DF w1, DF w2, DF w3) 
   return addDF(t, mulState(p3, w3));
 }
 
-// Element (j, channel c) of column `line` in a packed buffer.
+// Element (j, channel c) of column `line` in the current logical orientation.
 uint columnElement(uint line, uint j, uint c) {
   return rgbIndex(j * params.width + line) + c;
 }
@@ -310,24 +304,24 @@ uint columnElement(uint line, uint j, uint c) {
 void iirColumnInPlace(uint line, uint n, uint slot, uint c) {
   const Coeff B = loadCoeff(slot, c, kBlurFieldB), p1 = loadCoeff(slot, c, kBlurFieldP1),
               p2 = loadCoeff(slot, c, kBlurFieldP2), p3 = loadCoeff(slot, c, kBlurFieldP3);
-  DF w1 = DF(buf1[columnElement(line, 0u, c)], 0.0);
+  DF w1 = DF(FC_READ(buf1, columnElement(line, 0u, c)), 0.0);
   DF w2 = w1;
   DF w3 = w1;
   for (uint j = 0u; j < n; ++j) {
     const uint idx = columnElement(line, j, c);
-    const DF v = iirStep(B, p1, p2, p3, buf1[idx], w1, w2, w3);
-    buf1[idx] = v.hi;
+    const DF v = iirStep(B, p1, p2, p3, FC_READ(buf1, idx), w1, w2, w3);
+    FC_WRITE(buf1, idx, v.hi);
     w3 = w2;
     w2 = w1;
     w1 = v;
   }
-  DF y1 = DF(buf1[columnElement(line, n - 1u, c)], 0.0);
+  DF y1 = DF(FC_READ(buf1, columnElement(line, n - 1u, c)), 0.0);
   DF y2 = y1;
   DF y3 = y1;
   for (int jj = int(n) - 1; jj >= 0; --jj) {
     const uint idx = columnElement(line, uint(jj), c);
-    const DF y = iirStep(B, p1, p2, p3, buf1[idx], y1, y2, y3);
-    buf1[idx] = y.hi;
+    const DF y = iirStep(B, p1, p2, p3, FC_READ(buf1, idx), y1, y2, y3);
+    FC_WRITE(buf1, idx, y.hi);
     y3 = y2;
     y2 = y1;
     y1 = y;
@@ -339,24 +333,24 @@ void iirColumnInPlace(uint line, uint n, uint slot, uint c) {
 void iirColumnAccumulate(uint line, uint n, uint slot, uint c, float weight) {
   const Coeff B = loadCoeff(slot, c, kBlurFieldB), p1 = loadCoeff(slot, c, kBlurFieldP1),
               p2 = loadCoeff(slot, c, kBlurFieldP2), p3 = loadCoeff(slot, c, kBlurFieldP3);
-  DF w1 = DF(in0[columnElement(line, 0u, c)], 0.0);
+  DF w1 = DF(FC_READ(in0, columnElement(line, 0u, c)), 0.0);
   DF w2 = w1;
   DF w3 = w1;
   for (uint j = 0u; j < n; ++j) {
     const uint idx = columnElement(line, j, c);
-    const DF v = iirStep(B, p1, p2, p3, in0[idx], w1, w2, w3);
-    buf3[idx] = v.hi;
+    const DF v = iirStep(B, p1, p2, p3, FC_READ(in0, idx), w1, w2, w3);
+    FC_WRITE(buf3, idx, v.hi);
     w3 = w2;
     w2 = w1;
     w1 = v;
   }
-  DF y1 = DF(buf3[columnElement(line, n - 1u, c)], 0.0);
+  DF y1 = DF(FC_READ(buf3, columnElement(line, n - 1u, c)), 0.0);
   DF y2 = y1;
   DF y3 = y1;
   for (int jj = int(n) - 1; jj >= 0; --jj) {
     const uint idx = columnElement(line, uint(jj), c);
-    const DF y = iirStep(B, p1, p2, p3, buf3[idx], y1, y2, y3);
-    buf1[idx] = (params.clearAccumulator!=0u ? 0.0 : buf1[idx]) + weight * y.hi;
+    const DF y = iirStep(B, p1, p2, p3, FC_READ(buf3, idx), y1, y2, y3);
+    FC_WRITE(buf1, idx, (params.clearAccumulator!=0u ? 0.0 : FC_READ(buf1, idx)) + weight * y.hi);
     y3 = y2;
     y2 = y1;
     y1 = y;
@@ -370,7 +364,7 @@ void iirColumnAccumulate(uint line, uint n, uint slot, uint c, float weight) {
 float firPixel(uvec2 gid, uint c, float sigma, int radius, bool alongX) {
   const int x = int(gid.x);
   const int y = int(gid.y);
-  const float centre = in0[rgbIndex(gid.y * params.width + gid.x) + c];
+  const float centre = FC_READ(in0, rgbIndex(gid.y * params.width + gid.x) + c);
   if (radius <= 0) {
     return centre;
   }
@@ -387,7 +381,7 @@ float firPixel(uvec2 gid, uint c, float sigma, int radius, bool alongX) {
     const int hi = reflectIndex(p + k, n);
     const uint loIdx = alongX ? uint(y) * params.width + uint(lo) : uint(lo) * params.width + uint(x);
     const uint hiIdx = alongX ? uint(y) * params.width + uint(hi) : uint(hi) * params.width + uint(x);
-    acc += (in0[rgbIndex(loIdx) + c] + in0[rgbIndex(hiIdx) + c]) * g;
+    acc += (FC_READ(in0, rgbIndex(loIdx) + c) + FC_READ(in0, rgbIndex(hiIdx) + c)) * g;
     weightSum += 2.0 * g;
     g *= ratio;
     ratio *= ratioStep;
@@ -409,9 +403,9 @@ void transposeTile() {
     const uint y = group.y * 32u + local.y + k * 8u;
     if (x < params.width && y < params.height) {
       const uint idx = rgbIndex(y * params.width + x);
-      tile[0][local.y + k * 8u][local.x] = in0[idx];
-      tile[1][local.y + k * 8u][local.x] = in0[idx + 1u];
-      tile[2][local.y + k * 8u][local.x] = in0[idx + 2u];
+      tile[0][local.y + k * 8u][local.x] = FC_READ(in0, idx);
+      tile[1][local.y + k * 8u][local.x] = FC_READ(in0, idx + 1u);
+      tile[2][local.y + k * 8u][local.x] = FC_READ(in0, idx + 2u);
     }
   }
   barrier();
@@ -420,9 +414,9 @@ void transposeTile() {
     const uint ty = group.x * 32u + local.y + k * 8u;  // transposed y = original x
     if (tx < params.height && ty < params.width) {
       const uint idx = rgbIndex(ty * params.height + tx);
-      if ((mask & 1u) != 0u) buf1[idx] = tile[0][local.x][local.y + k * 8u];
-      if ((mask & 2u) != 0u) buf1[idx + 1u] = tile[1][local.x][local.y + k * 8u];
-      if ((mask & 4u) != 0u) buf1[idx + 2u] = tile[2][local.x][local.y + k * 8u];
+      if ((mask & 1u) != 0u) FC_WRITE(buf1, idx, tile[0][local.x][local.y + k * 8u]);
+      if ((mask & 2u) != 0u) FC_WRITE(buf1, idx + 1u, tile[1][local.x][local.y + k * 8u]);
+      if ((mask & 4u) != 0u) FC_WRITE(buf1, idx + 2u, tile[2][local.x][local.y + k * 8u]);
     }
   }
 }
@@ -437,8 +431,8 @@ void main() {
       for(uint c=0u;c<3u;++c) {
         float sum=0.0;
         for(uint y=0u;y<factor;++y) for(uint x=0u;x<factor;++x)
-          sum+=in0[rgbIndex((p.y*factor+y)*params.fullWidth+p.x*factor+x)+c];
-        buf1[index+c]=sum/float(factor*factor);
+          sum+=FC_READ(in0, rgbIndex((p.y*factor+y)*params.fullWidth+p.x*factor+x)+c);
+        FC_WRITE(buf1, index+c, sum/float(factor*factor));
       }
     } else {
       ivec2 size=ivec2(params.fullWidth/factor,params.fullHeight/factor);
@@ -446,9 +440,9 @@ void main() {
       ivec2 lo=ivec2(floor(q));vec2 t=fract(q);
       ivec2 a=clamp(lo,ivec2(0),size-1),b=clamp(lo+1,ivec2(0),size-1);
       for(uint c=0u;c<3u;++c) {
-        float v=mix(mix(in0[rgbIndex(uint(a.y*size.x+a.x))+c],in0[rgbIndex(uint(a.y*size.x+b.x))+c],t.x),
-                    mix(in0[rgbIndex(uint(b.y*size.x+a.x))+c],in0[rgbIndex(uint(b.y*size.x+b.x))+c],t.x),t.y);
-        buf1[index+c]=(params.clearAccumulator!=0u?0.0:buf1[index+c])+v;
+        float v=mix(mix(FC_READ(in0, rgbIndex(uint(a.y*size.x+a.x))+c),FC_READ(in0, rgbIndex(uint(a.y*size.x+b.x))+c),t.x),
+                    mix(FC_READ(in0, rgbIndex(uint(b.y*size.x+a.x))+c),FC_READ(in0, rgbIndex(uint(b.y*size.x+b.x))+c),t.x),t.y);
+        FC_WRITE(buf1, index+c, (params.clearAccumulator!=0u?0.0:FC_READ(buf1, index+c))+v);
       }
     }
     return;
@@ -490,33 +484,33 @@ void main() {
     for (uint c = 0u; c < 3u; ++c) {
       if (!blurIsIir(slot, c)) {
         const float v = firPixel(gid, c, blurSigma(slot, c), blurFirRadius(slot, c), alongX);
-        buf1[index + c] = alongX ? v : (params.clearAccumulator!=0u ? 0.0 : buf1[index+c]) + blurWeight(slot, c) * v;
+        FC_WRITE(buf1, index + c, alongX ? v : (params.clearAccumulator!=0u ? 0.0 : FC_READ(buf1, index+c)) + blurWeight(slot, c) * v);
       }
     }
     return;
   }
   if (params.operation == kOpClear) {
-    buf1[index] = 0.0;
-    buf1[index + 1u] = 0.0;
-    buf1[index + 2u] = 0.0;
+    FC_WRITE(buf1, index, 0.0);
+    FC_WRITE(buf1, index + 1u, 0.0);
+    FC_WRITE(buf1, index + 2u, 0.0);
     return;
   }
   if (params.operation == kOpScatterResolve) {
     // raw = (1 - s) * raw + s * scattered, scattered already folded in buf1
-    const vec3 raw = vec3(in0[index], in0[index + 1u], in0[index + 2u]);
-    const vec3 scattered = vec3(buf1[index], buf1[index + 1u], buf1[index + 2u]);
+    const vec3 raw = vec3(FC_READ(in0, index), FC_READ(in0, index + 1u), FC_READ(in0, index + 2u));
+    const vec3 scattered = vec3(FC_READ(buf1, index), FC_READ(buf1, index + 1u), FC_READ(buf1, index + 2u));
     const float amount = f(kFrameScatterAmount);
     precise vec3 resolved = (1.0 - amount) * raw + amount * scattered;
     if((params.component & 0x80000000u)!=0u) resolved=log2(max(resolved,vec3(0))+vec3(1e-10))*0.30102999566398119521;
-    buf3[index] = resolved.r;
-    buf3[index + 1u] = resolved.g;
-    buf3[index + 2u] = resolved.b;
+    FC_WRITE(buf3, index, resolved.r);
+    FC_WRITE(buf3, index + 1u, resolved.g);
+    FC_WRITE(buf3, index + 2u, resolved.b);
     return;
   }
   if (params.operation == kOpBounceResolveRaw) {
     // raw = raw + a_tot * halation_blur ; if renormalize: raw /= (1 + a_tot)
-    const vec3 raw = vec3(in0[index], in0[index + 1u], in0[index + 2u]);
-    const vec3 blur = vec3(buf1[index], buf1[index + 1u], buf1[index + 2u]);
+    const vec3 raw = vec3(FC_READ(in0, index), FC_READ(in0, index + 1u), FC_READ(in0, index + 2u));
+    const vec3 blur = vec3(FC_READ(buf1, index), FC_READ(buf1, index + 1u), FC_READ(buf1, index + 2u));
     // a_tot = halation_strength * halation_amount, exactly as
     // model/diffusion.cpp forms it: no clamp, because the CPU pass this must
     // stay within tolerance of does not clamp either.
@@ -530,8 +524,8 @@ void main() {
       resolved /= (vec3(1.0) + amount);
     }
     if((params.component & 0x80000000u)!=0u) resolved=log2(max(resolved,vec3(0))+vec3(1e-10))*0.30102999566398119521;
-    buf3[index] = resolved.r;
-    buf3[index + 1u] = resolved.g;
-    buf3[index + 2u] = resolved.b;
+    FC_WRITE(buf3, index, resolved.r);
+    FC_WRITE(buf3, index + 1u, resolved.g);
+    FC_WRITE(buf3, index + 2u, resolved.b);
   }
 }

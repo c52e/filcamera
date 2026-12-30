@@ -53,9 +53,9 @@ def prepare():
                     engineManifestSha256=sha(source / "engine/ORIGIN.json"),
                     recipeAdapterSha256=sha(ROOT / "app/src/main/java/io/github/c52e/filcamera/FilmStocks.kt"),
                     spatialAdapters=sources, lutFormat="srgb-log32-domain4-rfast-rgba16f-65-v1",
-                    precisionPolicy="018-fma32-grain16-storage-if-supported-shared-scratch-v1",
+                    precisionPolicy="r32f-images-density-r16f-or-r32f-v1",
                     lutPrecision="float32-fma-encoded-rgba16f",
-                    workgroups="pointwise256-or-capability64-raw16x8", storageProbes=False)
+                    workgroups="pointwise256-or-capability64-raw16x8")
     write_json(assets / "preview/engine.json", identity)
     write_json(assets / "lab/manifest.json", dict(schema=1, assets=inventory, inputs=[]))
     prepare_notices()

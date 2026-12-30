@@ -221,7 +221,7 @@ struct Buf {
 // new bounded three-stage API: one mapped bidirectional staging buffer, two
 // device-local ping-pong buffers, and no OpenFX/desktop host integration.
 struct ResidentBuf {
-    std::shared_ptr<fc::Buffer> sharedScratch;
+    FcSurface* surface=nullptr;
     VkBuffer buf = VK_NULL_HANDLE;
     VkDeviceMemory mem = VK_NULL_HANDLE;
     void* mapped = nullptr;
@@ -273,11 +273,6 @@ struct Ctx {
         VkFence fence = VK_NULL_HANDLE;
         Buf in, out, dyeB, cmfB;                // in/out grow-only; tables fixed
         bool pipelineReady = false;
-        // Whether the descriptor set currently names the RESIDENT frame
-        // planes rather than the mapped in/out pair (#220). Switching
-        // between them changes which buffers the set points at, so it has
-        // to force a rewrite the same way growing a buffer does.
-        bool boundResident = false;
     };
     Kernel scanFused;  // scan_spectral.comp (density -> encoded sRGB)
     Kernel scanLin;    // scan_spectral_lin.comp (density -> unclipped linear RGB)
@@ -308,18 +303,12 @@ struct Ctx {
     std::array<SpectrumCache,2> spectra{}; // pair/single slots, at most 256 MiB total
     std::array<ResidentBuf, 3> fftWork{};  // A, B, twiddles+kernel spectrum
 
-    // The resident frame (#220): a device-local ping-pong pair carrying the
-    // f32 interleaved plane between passes, plus the one host-visible staging
-    // buffer the single upload and single readback go through. `front` names
-    // the half holding the current image; a pass that writes flips it.
+    // Two R32F arrays alternate as source/destination. The external plane
+    // can occupy slot zero for the duration of a synchronous spatial lease.
     struct FrameResidency {
         ResidentBuf borrowedSlot;
         bool borrowed=false;
-        std::array<ResidentBuf, 2> plane{};
-        Buf staging;
-        VkCommandPool cpool = VK_NULL_HANDLE;
-        VkCommandBuffer cmd = VK_NULL_HANDLE;
-        VkFence fence = VK_NULL_HANDLE;
+        std::array<ResidentBuf,2> plane{};
         int width = 0;
         int height = 0;
         uint32_t front = 0;
@@ -328,10 +317,9 @@ struct Ctx {
     // filming_stage.comp (#218): four bindings again -- source, destination,
     // the tc_lut and the concatenated axis|curve table.
     Kernel filmK;
-    // halation_scatter.comp (#206): one pipeline, eleven descriptor sets (one
-    // per buffer-role permutation of the op sequence), four device-local
-    // whole-frame work buffers, one mapped staging band, one frame-floats
-    // buffer. Grow-only like the scan kernels; torn down on failure only.
+    std::unique_ptr<fc::Compute> frameShader;
+    // Permutations of a small image set share a pipeline. Only the explicit
+    // host-array entry point needs staging for the source and result.
     struct HalationKernel {
         VkShaderModule shader = VK_NULL_HANDLE;
         VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
@@ -385,7 +373,7 @@ struct Ctx {
     }
 
     void destroyResidentBuf(ResidentBuf& b) {
-        if(b.sharedScratch) {b.sharedScratch.reset();b.buf=VK_NULL_HANDLE;b.mem=VK_NULL_HANDLE;b.mapped=nullptr;b.cap=0;b.allocationSize=0;b.memoryFlags=0;b.reservation.reset();return;}
+        if(b.surface) {fc_surface_put(shared,b.surface);b.surface=nullptr;}
         if (b.mapped) {
             vkUnmapMemory(device, b.mem);
             b.mapped = nullptr;
@@ -609,60 +597,25 @@ struct Ctx {
         s.pipelineReady = false;
     }
 
+    bool ensureImage(ResidentBuf& b,uint32_t w,uint32_t h) {
+        if(b.surface && b.surface->width==w && b.surface->height==h) return true;
+        destroyResidentBuf(b);
+        b.surface=fc_surface_get(shared,w,h,3);
+        if(!b.surface) return false;
+        b.cap=uint64_t(w)*h*12;b.allocationSize=b.surface->allocated;
+        return true;
+    }
     void destroyFrame() {
         if (!device) return;
         if(frame.borrowed) {std::swap(frame.plane[0],frame.borrowedSlot);frame.borrowedSlot={};frame.borrowed=false;}
-        if (frame.fence) { vkDestroyFence(device, frame.fence, nullptr); frame.fence = VK_NULL_HANDLE; }
-        if (frame.cpool) {
-            vkDestroyCommandPool(device, frame.cpool, nullptr);
-            frame.cpool = VK_NULL_HANDLE;
-            frame.cmd = VK_NULL_HANDLE;
-        }
         for (ResidentBuf& b : frame.plane) destroyResidentBuf(b);
-        destroyBuf(frame.staging);
         frame.width = frame.height = 0;
         frame.front = 0;
         frame.open = false;
     }
 
-    // One staging <-> plane copy, submitted and waited on. Both directions go
-    // through the same path because both are a single vkCmdCopyBuffer with the
-    // barrier that makes the write visible to whoever reads next.
-    bool frameCopy(bool toDevice, VkDeviceSize bytes) {
-        if (vkResetCommandBuffer(frame.cmd, 0) != VK_SUCCESS) return false;
-        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        if (vkBeginCommandBuffer(frame.cmd, &bi) != VK_SUCCESS) return false;
-        VkMemoryBarrier pre{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-        pre.srcAccessMask = toDevice ? VK_ACCESS_HOST_WRITE_BIT : VK_ACCESS_SHADER_WRITE_BIT;
-        pre.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-        vkCmdPipelineBarrier(frame.cmd,
-                             toDevice ? VK_PIPELINE_STAGE_HOST_BIT
-                                      : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &pre, 0, nullptr, 0, nullptr);
-        VkBufferCopy region{0, 0, bytes};
-        if (toDevice)
-            vkCmdCopyBuffer(frame.cmd, frame.staging.buf, frame.plane[frame.front].buf, 1, &region);
-        else
-            vkCmdCopyBuffer(frame.cmd, frame.plane[frame.front].buf, frame.staging.buf, 1, &region);
-        VkMemoryBarrier post{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-        post.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        post.dstAccessMask = toDevice ? VK_ACCESS_SHADER_READ_BIT : VK_ACCESS_HOST_READ_BIT;
-        vkCmdPipelineBarrier(frame.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                             toDevice ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
-                                      : VK_PIPELINE_STAGE_HOST_BIT,
-                             0, 1, &post, 0, nullptr, 0, nullptr);
-        if (vkEndCommandBuffer(frame.cmd) != VK_SUCCESS) return false;
-        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-        si.commandBufferCount = 1;
-        si.pCommandBuffers = &frame.cmd;
-        if (vkQueueSubmit(queue, 1, &si, frame.fence) != VK_SUCCESS) return false;
-        if (vkWaitForFences(device, 1, &frame.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) return false;
-        return vkResetFences(device, 1, &frame.fence) == VK_SUCCESS;
-    }
-
     void destroyScan() {
-        densityStorage.reset();
+        frameShader.reset();densityStorage.reset();
         if (!device) return;
         vkDeviceWaitIdle(device);
         destroyKernel(scanFused);
@@ -1869,21 +1822,15 @@ bool grain_sample(const GrainSampleRequest& request, float* out_rgb,
             push.groups_x=grid.groups_x;push.width=request.width;push.height=request.height;
             for(int i=0;i<3;++i) push.subtract[i]=request.subtract[i];
             auto& output=c.frame.plane[c.frame.front^1u];const auto start=std::chrono::steady_clock::now();
-            d.out_of_branch=c.densityStorage->sample({c.shared,output.buf,output.cap},cellData.data(),cellData.size(),&push,sizeof(push));
-            // The sampler fence ends the nine-layer density lifetime. Halation
-            // work[0] is the later blur's source plane, never a live history.
-            // A shared owner prevents either subsystem from freeing its lease.
-            auto scratch=c.densityStorage->completedScratch();
-            if(scratch && c.halation.work[0].buf!=scratch->buffer) {
-                auto& target=c.halation.work[0];c.destroyResidentBuf(target);
-                target.sharedScratch=scratch;target.buf=scratch->buffer;target.mem=scratch->memory;
-                target.cap=scratch->bytes;target.allocationSize=scratch->bytes;target.memoryFlags=VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-            }
+            d.out_of_branch=c.densityStorage->sample({c.shared,output.surface,output.cap},cellData.data(),cellData.size(),&push,sizeof(push));
             d.gpu_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
-            c.frame.front^=1u;d.slices=(request.npix+fc::buffer_chunk_size(limits,12)-1)/fc::buffer_chunk_size(limits,12);d.engaged=true;d.reason="";if(diagnostics) *diagnostics=d;return true;
+            c.frame.front^=1u;d.slices=1;d.engaged=true;d.reason="";if(diagnostics) *diagnostics=d;return true;
         } catch(const std::exception&) {c.densityStorage.reset();return give_up("density-sampler-failed");}
     }
 
+    // Only external CPU arrays use the host transfer API below. Never fall
+    // through to it when a resident producer failed or was cancelled.
+    if(resident) return give_up("missing-density-image");
     const PointwiseDispatchGrid grid =
         plan_pointwise_dispatch(request.npix, limits.maxComputeWorkGroupCount[0],
                                 limits.maxComputeWorkGroupCount[1]);
@@ -1917,14 +1864,13 @@ bool grain_sample(const GrainSampleRequest& request, float* out_rgb,
         // cells, asked for next to the diffusion transform's own scratch.
         why = "allocation-failed";
         if (!c.ensureBuf(s.in, inBytes)) break;
-        if (!resident && !c.ensureBuf(s.out, outBytes)) break;
+        if (!c.ensureBuf(s.out, outBytes)) break;
         if (!c.ensureBuf(s.dyeB, cellBytes)) break;      // per-cell constants
         if (!c.ensureBuf(s.cmfB, counterBytes)) break;   // out-of-branch counter
         why = "dispatch-failed";
         {
-            s.boundResident=resident;
-            VkBuffer bufs[4] = {s.in.buf, resident?c.frame.plane[c.frame.front^1u].buf:s.out.buf, s.dyeB.buf, s.cmfB.buf};
-            VkDeviceSize caps[4] = {s.in.cap, resident?c.frame.plane[c.frame.front^1u].cap:s.out.cap, s.dyeB.cap, s.cmfB.cap};
+            VkBuffer bufs[4] = {s.in.buf, s.out.buf, s.dyeB.buf, s.cmfB.buf};
+            VkDeviceSize caps[4] = {s.in.cap, s.out.cap, s.dyeB.cap, s.cmfB.cap};
             VkDescriptorBufferInfo dbi[4];
             VkWriteDescriptorSet wds[4];
             for (uint32_t i = 0; i < 4; ++i) {
@@ -1948,10 +1894,10 @@ bool grain_sample(const GrainSampleRequest& request, float* out_rgb,
         // must never decide a pixel. The CPU sampler yields zero grain for a
         // non-finite density (fast_poisson_one rejects a NaN rate), and density
         // 0 is the closest finite stand-in.
-        if(!resident) fc_gpu_count(FC_IMAGE_UPLOAD,inBytes);
+        fc_gpu_count(FC_IMAGE_UPLOAD,inBytes);
         fc_gpu_count(FC_CONSTANT_UPLOAD,cellBytes+4);
         const auto t_up = std::chrono::steady_clock::now();
-        if(!resident) {
+        {
             float* dst = static_cast<float*>(s.in.mapped);
             const float* src = request.density_cells;
             parallel_for(0, static_cast<int>(nin), [&](int lo, int hi) {
@@ -1982,7 +1928,7 @@ bool grain_sample(const GrainSampleRequest& request, float* out_rgb,
             const uint32_t n=std::min(chunk,request.npix-base);
             const auto grid=plan_pointwise_dispatch(n,limits.maxComputeWorkGroupCount[0],limits.maxComputeWorkGroupCount[1]);
             push.npix=n;push.base_pixel=base;push.groups_x=grid.groups_x;
-            VkDescriptorBufferInfo info{resident?c.frame.plane[c.frame.front^1u].buf:s.out.buf,VkDeviceSize(base)*12,VkDeviceSize(n)*12};
+            VkDescriptorBufferInfo info{s.out.buf,VkDeviceSize(base)*12,VkDeviceSize(n)*12};
             VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
             write.dstSet=s.dset;write.dstBinding=1;write.descriptorCount=1;
             write.descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;write.pBufferInfo=&info;
@@ -2013,15 +1959,12 @@ bool grain_sample(const GrainSampleRequest& request, float* out_rgb,
 
         const auto t_back = std::chrono::steady_clock::now();
         {
-            if(resident) c.frame.front^=1u;
-            else {
             fc_gpu_count(FC_INTERMEDIATE_READBACK,outBytes);
             const float* outp = static_cast<const float*>(s.out.mapped);
             parallel_for(0, static_cast<int>(nout), [&](int lo, int hi) {
                 std::memcpy(out_rgb + lo, outp + lo,
                             static_cast<size_t>(hi - lo) * sizeof(float));
             });
-            }
             fc_gpu_count(FC_STATISTIC_READBACK,4);
             uint32_t got = 0;
             std::memcpy(&got, s.cmfB.mapped, sizeof(uint32_t));
@@ -2045,41 +1988,9 @@ bool grain_sample(const GrainSampleRequest& request, float* out_rgb,
 // --- frame residency (#220) -------------------------------------------------
 namespace {
 
-// Allocate (or reuse) the ping-pong pair, the staging buffer and the one-off
-// command objects. Device-local and HOST_VISIBLE-shunning for the planes, for
-// the reason findPreferredMemType documents: on a unified-memory phone every
-// type is DEVICE_LOCAL and the first match is the host-coherent one.
-bool ensure_frame(Ctx& c, int width, int height,bool staging=true) {
-    const uint64_t comps = static_cast<uint64_t>(width) * height * 3;
-    const VkDeviceSize bytes = comps * sizeof(float);
-    constexpr VkBufferUsageFlags kUsage =
-        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-        VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-    PointwiseChainDiagnostics unused{};
-    for (ResidentBuf& b : c.frame.plane) {
-        if (!c.ensureResidentBuf(b, bytes, kUsage,
-                                 VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-                                 VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-                                 /*persistentMap=*/false, unused,
-                                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
-            return false;
-    }
-    if (staging && !c.ensureBuf(c.frame.staging, bytes)) return false;
-    if (c.frame.cpool == VK_NULL_HANDLE) {
-        VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
-        cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-        cpci.queueFamilyIndex = c.queueFamily;
-        if (vkCreateCommandPool(c.device, &cpci, nullptr, &c.frame.cpool) != VK_SUCCESS)
-            return false;
-        VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-        cbai.commandPool = c.frame.cpool;
-        cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-        cbai.commandBufferCount = 1;
-        if (vkAllocateCommandBuffers(c.device, &cbai, &c.frame.cmd) != VK_SUCCESS) return false;
-        VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-        if (vkCreateFence(c.device, &fci, nullptr, &c.frame.fence) != VK_SUCCESS) return false;
-    }
-    return true;
+// Host-array callers own both planes. GPU callers can lend their input.
+bool ensure_frame(Ctx& c,int width,int height) {
+    return c.ensureImage(c.frame.plane[0],width,height) && c.ensureImage(c.frame.plane[1],width,height);
 }
 
 }  // namespace
@@ -2101,14 +2012,13 @@ bool frame_open(const double* rgb, int width, int height,
     Ctx& c = ctx();
     if (!c.ok) return give_up("gpu-unavailable");
     if (c.frame.open) return give_up("already-open");
-    if (comps * sizeof(float) > c.properties.limits.maxStorageBufferRange)
-        return give_up("buffer-too-large");
 
     const auto t0 = std::chrono::steady_clock::now();
     if (!ensure_frame(c, width, height)) { c.destroyFrame(); return give_up("allocation-failed"); }
     c.frame.front = 0;
+    std::vector<float> host(comps);
     {
-        float* dst = static_cast<float*>(c.frame.staging.mapped);
+        float* dst = host.data();
         parallel_for(0, static_cast<int>(comps), [&](int lo, int hi) {
             for (int i = lo; i < hi; ++i) {
                 const double v = rgb[i];
@@ -2116,7 +2026,7 @@ bool frame_open(const double* rgb, int width, int height,
             }
         });
     }
-    if (!c.frameCopy(/*toDevice=*/true, comps * sizeof(float))) {
+    if (!fc_surface_transfer(c.shared,c.frame.plane[0].surface,host.data(),true)) {
         c.destroyFrame();
         return give_up("upload-failed");
     }
@@ -2147,12 +2057,13 @@ bool frame_close(double* rgb, FrameDiagnostics* diagnostics) {
     const uint64_t comps =
         static_cast<uint64_t>(c.frame.width) * c.frame.height * 3;
     const auto t0 = std::chrono::steady_clock::now();
-    if (!c.frameCopy(/*toDevice=*/false, comps * sizeof(float))) {
+    std::vector<float> host(comps);
+    if (!fc_surface_transfer(c.shared,c.frame.plane[c.frame.front].surface,host.data(),false)) {
         c.frame.open = false;
         return give_up("readback-failed");
     }
     {
-        const float* src = static_cast<const float*>(c.frame.staging.mapped);
+        const float* src=host.data();
         parallel_for(0, static_cast<int>(comps), [&](int lo, int hi) {
             for (int i = lo; i < hi; ++i) rgb[i] = static_cast<double>(src[i]);
         });
@@ -2171,9 +2082,7 @@ void frame_discard() {
     Ctx& c = ctx();
     if (!c.ok) return;
     if(c.frame.borrowed) {std::swap(c.frame.plane[0],c.frame.borrowedSlot);c.frame.borrowedSlot={};c.frame.borrowed=false;}
-    // The plane stays allocated -- it is grow-only scratch like every other
-    // buffer here -- but it must stop being ADVERTISED, or the next frame reads
-    // a stale image as if it were its own input.
+    // Keep owned surfaces for the next frame of this shape.
     c.frame.open = false;
 }
 
@@ -2309,10 +2218,9 @@ bool run_filming_stage(const FilmingStageRun& r, FilmingStageDiagnostics* diagno
     const uint64_t geom_elems = r.npix_is_components
                                    ? static_cast<uint64_t>(r.width) * r.height * 3
                                    : static_cast<uint64_t>(r.width) * r.height;
-    // MODE_LAYERS writes npix*9, which is not the frame's shape, so it can never
-    // BE the resident plane -- it is the grain sampler's input buffer instead.
-    const bool frame_shaped = true;
-    const bool resident = frame_shaped && c.frame.open && r.width > 0 && r.height > 0 &&
+    // MODE_LAYERS produces a separate nine-layer image, so it can never
+    // replace the resident RGB plane.
+    const bool resident = c.frame.open && r.width > 0 && r.height > 0 &&
                           c.frame.width == r.width && c.frame.height == r.height &&
                           geom_elems == r.npix;
     // MODE_MAX produces its answer in the table buffer, not in the plane, so it
@@ -2355,17 +2263,15 @@ bool run_filming_stage(const FilmingStageRun& r, FilmingStageDiagnostics* diagno
             static_cast<VkDeviceSize>(r.table_b_floats_min) * sizeof(float);
         if (want > tblBBytes) tblBBytes = want;
     }
-    const bool stored_layers = resident && r.mode == kFilmModeLayers && fc_gpu_storage() != -2;
-    // DensityStorage validates the actual selected allocation (e.g. nine f16
-    // layers), not this generic pass's hypothetical nine-f32 destination.
-    if (planeBytes > limits.maxStorageBufferRange ||
-        (!stored_layers && dstBytes > limits.maxStorageBufferRange) ||
+    const bool stored_layers = resident && r.mode == kFilmModeLayers;
+    // Only host-array dispatches bind the input and output as buffers.
+    if ((!resident && (planeBytes > limits.maxStorageBufferRange || dstBytes > limits.maxStorageBufferRange)) ||
         tblABytes > limits.maxStorageBufferRange || tblBBytes > limits.maxStorageBufferRange)
         return give_up("buffer-too-large");
 
     if(stored_layers) {
         try {
-            const int mode=fc_gpu_selected_storage();
+            const int mode=fc_gpu_selected_storage(r.width,r.height);
             if(!c.densityStorage || !c.densityStorage->matches(c.shared,r.width,r.height,mode)) {
                 c.densityStorage.reset();c.destroyBuf(c.grainK.in);
                 c.densityStorage=std::make_unique<DensityStorage>(c.shared,r.width,r.height,mode);
@@ -2373,7 +2279,7 @@ bool run_filming_stage(const FilmingStageRun& r, FilmingStageDiagnostics* diagno
             FilmingStagePush push{};push.npix=r.npix;push.groups_x=grid.groups_x;push.total_groups=grid.total_groups;
             push.mode=r.mode;push.flags=r.flags;push.n=r.n;push.L=r.L;push.src_gain=float(r.width);
             auto& source=c.frame.plane[c.frame.front];const auto start=std::chrono::steady_clock::now();
-            c.densityStorage->layers({c.shared,source.buf,source.cap},r.curve_axis,r.curve_count,&push,sizeof(push));
+            c.densityStorage->layers({c.shared,source.surface,source.cap},r.curve_axis,r.curve_count,&push,sizeof(push));
             d.gpu_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
             d.engaged=true;d.reason="";if(diagnostics) *diagnostics=d;return true;
         } catch(const std::exception&) {c.densityStorage.reset();return give_up("density-producer-failed");}
@@ -2381,7 +2287,7 @@ bool run_filming_stage(const FilmingStageRun& r, FilmingStageDiagnostics* diagno
 
     bool ok = false;
     do {
-        if (!s.pipelineReady &&
+        if (!resident && !s.pipelineReady &&
             !build_scan_pipeline(c, s, kFilmingStageSpv, sizeof(kFilmingStageSpv),
                                  sizeof(FilmingStagePush)))
             break;
@@ -2389,17 +2295,12 @@ bool run_filming_stage(const FilmingStageRun& r, FilmingStageDiagnostics* diagno
             if (!c.ensureBuf(s.in, planeBytes)) break;
             if (!c.ensureBuf(s.out, dstBytes)) break;
         }
-        if(resident && r.mode==kFilmModeLayers && !c.ensureBuf(c.grainK.in,dstBytes)) break;
+
         if (!c.ensureBuf(s.dyeB, tblABytes)) break;
         if (!c.ensureBuf(s.cmfB, tblBBytes)) break;
-        // Restore full ranges after a previous run left chunk-local bindings.
-        {
-            VkBuffer inBuf = resident ? c.frame.plane[c.frame.front].buf : s.in.buf;
-            VkBuffer outBuf = resident ? c.frame.plane[c.frame.front ^ 1u].buf : s.out.buf;
-            if(resident && r.mode==kFilmModeLayers) outBuf=c.grainK.in.buf;
-            VkDeviceSize inCap = resident ? c.frame.plane[c.frame.front].cap : s.in.cap;
-            VkDeviceSize outCap = resident ? c.frame.plane[c.frame.front ^ 1u].cap : s.out.cap;
-            if(resident && r.mode==kFilmModeLayers) outCap=c.grainK.in.cap;
+        if(!resident) {
+            VkBuffer inBuf=s.in.buf,outBuf=s.out.buf;
+            VkDeviceSize inCap=s.in.cap,outCap=s.out.cap;
             VkBuffer bufs[4] = {inBuf, outBuf, s.dyeB.buf, s.cmfB.buf};
             VkDeviceSize caps[4] = {inCap, outCap, s.dyeB.cap, s.cmfB.cap};
             VkDescriptorBufferInfo dbi[4];
@@ -2414,7 +2315,6 @@ bool run_filming_stage(const FilmingStageRun& r, FilmingStageDiagnostics* diagno
                 wds[i].pBufferInfo = &dbi[i];
             }
             vkUpdateDescriptorSets(c.device, 4, wds, 0, nullptr);
-            s.boundResident = resident;
         }
 
         if(!resident) fc_gpu_count(FC_IMAGE_UPLOAD,planeBytes);
@@ -2473,39 +2373,52 @@ bool run_filming_stage(const FilmingStageRun& r, FilmingStageDiagnostics* diagno
 
         const auto t_gpu = std::chrono::steady_clock::now();
         bool dispatch_ok = true;
-        const uint32_t chunk=r.mode==kFilmModeSubC?fc::buffer_chunk_size(limits,12):r.npix;
-        for(uint32_t base=0;base<r.npix;base+=chunk) {
-            const uint32_t n=std::min(chunk,r.npix-base);
-            const auto grid=plan_pointwise_dispatch(n,limits.maxComputeWorkGroupCount[0],limits.maxComputeWorkGroupCount[1]);
-            push.npix=n;push.groups_x=grid.groups_x;push.total_groups=grid.total_groups;
-            if(r.mode==kFilmModeSubC) {
-                VkDescriptorBufferInfo infos[2]={
-                    {resident?c.frame.plane[c.frame.front].buf:s.in.buf,VkDeviceSize(base)*12,VkDeviceSize(n)*12},
-                    {resident?c.frame.plane[c.frame.front^1u].buf:s.out.buf,VkDeviceSize(base)*12,VkDeviceSize(n)*12}};
-                VkWriteDescriptorSet writes[2]{};
-                for(uint32_t i=0;i<2;++i) {
-                    writes[i]={VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};writes[i].dstSet=s.dset;writes[i].dstBinding=i;
-                    writes[i].descriptorCount=1;writes[i].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;writes[i].pBufferInfo=&infos[i];
+        if(resident) {
+            static const uint32_t shader[]=
+#include "frame_spv.inc"
+            ;
+            if(!c.frameShader) c.frameShader=std::make_unique<fc::Compute>(c.shared,shader,sizeof(shader),4,sizeof(push),
+                std::vector<VkDescriptorType>{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                    VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER});
+            const auto* src=c.frame.plane[c.frame.front].surface;
+            const auto* dst=c.frame.plane[c.frame.front^(in_place?0u:1u)].surface;
+            c.frameShader->run({{},{},{s.dyeB.buf,0,s.dyeB.cap},{s.cmfB.buf,0,s.cmfB.cap}},
+                &push,sizeof(push),r.npix,{src->descriptor(),dst->descriptor(),{},{}});
+        } else {
+            const uint32_t chunk=r.mode==kFilmModeSubC?fc::buffer_chunk_size(limits,12):r.npix;
+            for(uint32_t base=0;base<r.npix;base+=chunk) {
+                const uint32_t n=std::min(chunk,r.npix-base);
+                const auto grid=plan_pointwise_dispatch(n,limits.maxComputeWorkGroupCount[0],limits.maxComputeWorkGroupCount[1]);
+                push.npix=n;push.groups_x=grid.groups_x;push.total_groups=grid.total_groups;
+                if(r.mode==kFilmModeSubC) {
+                    VkDescriptorBufferInfo infos[2]={
+                        {s.in.buf,VkDeviceSize(base)*12,VkDeviceSize(n)*12},
+                        {s.out.buf,VkDeviceSize(base)*12,VkDeviceSize(n)*12}};
+                    VkWriteDescriptorSet writes[2]{};
+                    for(uint32_t i=0;i<2;++i) {
+                        writes[i]={VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};writes[i].dstSet=s.dset;writes[i].dstBinding=i;
+                        writes[i].descriptorCount=1;writes[i].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;writes[i].pBufferInfo=&infos[i];
+                    }
+                    vkUpdateDescriptorSets(c.device,2,writes,0,nullptr);
                 }
-                vkUpdateDescriptorSets(c.device,2,writes,0,nullptr);
+                if (vkResetCommandBuffer(s.cmd, 0) != VK_SUCCESS) { dispatch_ok = false; break; }
+                VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+                bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+                if (vkBeginCommandBuffer(s.cmd, &bi) != VK_SUCCESS) { dispatch_ok = false; break; }
+                lab_compute_barrier(s.cmd);vkCmdBindPipeline(s.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s.pipe);
+                vkCmdBindDescriptorSets(s.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s.pl, 0, 1,
+                                        &s.dset, 0, nullptr);
+                vkCmdPushConstants(s.cmd, s.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                                   sizeof(FilmingStagePush), &push);
+                vkCmdDispatch(s.cmd, grid.groups_x, grid.groups_y, 1);
+                if (vkEndCommandBuffer(s.cmd) != VK_SUCCESS) { dispatch_ok = false; break; }
+                VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+                si.commandBufferCount = 1;
+                si.pCommandBuffers = &s.cmd;
+                if (vkQueueSubmit(c.queue, 1, &si, s.fence) != VK_SUCCESS) { dispatch_ok = false; break; }
+                if (vkWaitForFences(c.device, 1, &s.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) { dispatch_ok = false; break; }
+                if (vkResetFences(c.device, 1, &s.fence) != VK_SUCCESS) { dispatch_ok = false; break; }
             }
-            if (vkResetCommandBuffer(s.cmd, 0) != VK_SUCCESS) { dispatch_ok = false; break; }
-            VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-            bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-            if (vkBeginCommandBuffer(s.cmd, &bi) != VK_SUCCESS) { dispatch_ok = false; break; }
-            lab_compute_barrier(s.cmd);vkCmdBindPipeline(s.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s.pipe);
-            vkCmdBindDescriptorSets(s.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s.pl, 0, 1,
-                                    &s.dset, 0, nullptr);
-            vkCmdPushConstants(s.cmd, s.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0,
-                               sizeof(FilmingStagePush), &push);
-            vkCmdDispatch(s.cmd, grid.groups_x, grid.groups_y, 1);
-            if (vkEndCommandBuffer(s.cmd) != VK_SUCCESS) { dispatch_ok = false; break; }
-            VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-            si.commandBufferCount = 1;
-            si.pCommandBuffers = &s.cmd;
-            if (vkQueueSubmit(c.queue, 1, &si, s.fence) != VK_SUCCESS) { dispatch_ok = false; break; }
-            if (vkWaitForFences(c.device, 1, &s.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) { dispatch_ok = false; break; }
-            if (vkResetFences(c.device, 1, &s.fence) != VK_SUCCESS) { dispatch_ok = false; break; }
         }
         d.gpu_ms = std::chrono::duration<double, std::milli>(
                        std::chrono::steady_clock::now() - t_gpu).count();
@@ -2516,7 +2429,7 @@ bool run_filming_stage(const FilmingStageRun& r, FilmingStageDiagnostics* diagno
             // The result is the new front. Nothing crosses the bus. MODE_MAX
             // wrote no plane, so it must leave the front alone or the next pass
             // would read the stale half.
-            if (writes_plane && !in_place && r.mode!=kFilmModeLayers) c.frame.front ^= 1u;
+            if (writes_plane && !in_place) c.frame.front ^= 1u;
         } else if (writes_plane) {
             fc_gpu_count(FC_INTERMEDIATE_READBACK,dstBytes);
             const float* src = static_cast<const float*>(s.out.mapped);
@@ -2746,7 +2659,7 @@ bool blend_mix(const double* a, const double* b, double* out, int width, int hei
     // resident. Only `a`/`out` can come from the frame.
     if(resident && !b && !unsharp) {
         std::lock_guard<std::mutex> lock(gpu_mutex());auto& c=ctx();auto& a=c.frame.plane[c.frame.front];auto& b=c.frame.plane[c.frame.front^1u];
-        if(!fc_gpu_plane(c.shared,a.buf,a.cap,b.buf,b.cap,comps,1,0,1,0,2,float(amount))) return give_up("resident-blend-failed");
+        if(!fc_gpu_plane(c.shared,a.surface,b.surface,nullptr,0,comps,1,0,1,0,2,float(amount))) return give_up("resident-blend-failed");
         c.frame.front^=1u;d.engaged=true;d.resident=true;if(diagnostics) *diagnostics=d;return true;
     }
     if (b == nullptr) return give_up("invalid-request");
@@ -3228,8 +3141,8 @@ bool fft_convolve(const FftConvolveRequest& r, double* out,
         if(resident) {
             const auto& source=c.frame.plane[c.frame.front];
             auto gather=[&](int channel,uint32_t offset) {
-                return r.reduction==1 ? fc_gpu_plane(c.shared,source.buf,source.cap,s.cmfB.buf,s.cmfB.cap,uint32_t(srcCount),3,channel,1,offset,1,0) :
-                    fc_gpu_diffusion_resample(c.shared,source.buf,source.cap,s.cmfB.buf,s.cmfB.cap,source.buf,source.cap,
+                return r.reduction==1 ? fc_gpu_plane(c.shared,source.surface,nullptr,s.cmfB.buf,s.cmfB.cap,uint32_t(srcCount),3,channel,1,offset,1,0) :
+                    fc_gpu_diffusion_resample(c.shared,source.surface,s.cmfB.buf,s.cmfB.cap,source.surface,
                         r.width,r.height,r.reduction,offset,channel,true,nullptr);
             };
             if(!gather(r.channel,0)) throw std::runtime_error("FFT GPU gather failed");
@@ -3497,8 +3410,8 @@ bool fft_convolve(const FftConvolveRequest& r, double* out,
                 if(resident) {
                     auto& target=c.frame.plane[c.frame.front^1u];
                     auto& original=c.frame.plane[c.frame.front];
-                    const bool good=r.reduction==1 ? fc_gpu_plane(c.shared,s.cmfB.buf,s.cmfB.cap,target.buf,target.cap,uint32_t(outCount),1,uint32_t(base),r.out_stride,offset,0,0) :
-                        fc_gpu_diffusion_resample(c.shared,s.cmfB.buf,s.cmfB.cap,target.buf,target.cap,original.buf,original.cap,
+                    const bool good=r.reduction==1 ? fc_gpu_plane(c.shared,nullptr,target.surface,s.cmfB.buf,s.cmfB.cap,uint32_t(outCount),1,uint32_t(base),r.out_stride,offset,0,0) :
+                        fc_gpu_diffusion_resample(c.shared,target.surface,s.cmfB.buf,s.cmfB.cap,original.surface,
                             r.width,r.height,r.reduction,uint32_t(base),offset,false,offset==r.out_offset?r.core:r.core2);
                     if(!good) throw std::runtime_error("FFT GPU scatter failed");
                     return;
@@ -3549,12 +3462,8 @@ bool fft_convolve(const FftConvolveRequest& r, double* out,
 //   blur   = sum_k decay_k * G(sigma_h[c] * sqrt(k)) * raw'      (k = 1..N)
 //   out    = raw' + a[c] * blur, / (1 + a[c]) when renormalising
 //
-// Residency: the whole frame lives on the device for the pass (four packed
-// f32 planes), so every blur, IIR sweeps included, sees the complete image
-// exactly as the CPU pass does; the earlier row slicing with a halo left an
-// IIR transient at slice joins and could not fit the DIR tail's 10-sigma halo
-// at export scale. Upload and readback go through a fixed staging band of
-// whole rows, which never touches the numbers (a test proves this).
+// Each sweep sees the whole R32F array. Only the host-array entry point
+// uses staging bands and rearranges interleaved RGB into image layers.
 // ---------------------------------------------------------------------------
 namespace {
 
@@ -3651,7 +3560,7 @@ bool build_halation_pipeline(Ctx& c, Ctx::HalationKernel& k) {
     VkDescriptorSetLayoutBinding b[5]{};
     for (uint32_t i = 0; i < 5; ++i) {
         b[i].binding = bindingIds[i];
-        b[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        b[i].descriptorType = i<4 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         b[i].descriptorCount = 1;
         b[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
     }
@@ -3674,11 +3583,11 @@ bool build_halation_pipeline(Ctx& c, Ctx::HalationKernel& k) {
     cpci.stage.pName = "main";
     cpci.layout = k.pl;
     if (vkCreateComputePipelines(c.device, VK_NULL_HANDLE, 1, &cpci, nullptr, &k.pipe) != VK_SUCCESS) return false;
-    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 5u * kHalSetCount};
+    VkDescriptorPoolSize ps[]={{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,kHalSetCount},{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,4u*kHalSetCount}};
     VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     dpci.maxSets = kHalSetCount;
-    dpci.poolSizeCount = 1;
-    dpci.pPoolSizes = &ps;
+    dpci.poolSizeCount = 2;
+    dpci.pPoolSizes = ps;
     if (vkCreateDescriptorPool(c.device, &dpci, nullptr, &k.dpool) != VK_SUCCESS) return false;
     std::array<VkDescriptorSetLayout, kHalSetCount> layouts{};
     layouts.fill(k.dsl);
@@ -3702,45 +3611,38 @@ bool build_halation_pipeline(Ctx& c, Ctx::HalationKernel& k) {
     return true;
 }
 
-// Buffer roles per descriptor set: (in0, buf1, in2, buf3) over the four
-// whole-frame work buffers S (source), SUM (weighted blur sum), X (X-blurred
-// image, later the scattered image), XT (transposed scratch). One separable
-// blur is: X pass S -> X (FIR channels per pixel; IIR channels transpose
-// S -> XT, filter XT in place, transpose back XT -> X), then a Y pass
-// SUM += w * blurY(X) (IIR channels use XT as the forward-sweep scratch).
-//   0 X FIR S -> X          1 transpose S -> XT, IIR in place on XT
-//   2 transpose XT -> X     3 Y accumulate X -> SUM (scratch XT)
-//   4 clear SUM             5 resolve (S, SUM) -> X
-// The bounce blurs after a scatter step read the scattered image in X and
-// use S, now free, as their X-blurred buffer:
-//   6 X FIR X -> S          7 transpose X -> XT, IIR in place on XT
-//   8 transpose XT -> S     9 Y accumulate S -> SUM (scratch XT)
-//  10 resolve (X, SUM) -> S
-// Unused bindings of a set hold a buffer the op never touches.
-void write_halation_sets(Ctx& c, Ctx::HalationKernel& k) {
-    const VkBuffer S = k.work[kHalSrc].buf, SUM = k.work[kHalSum].buf,
-                   X = k.work[kHalX].buf, XT = k.work[kHalXT].buf;
-    const VkBuffer L=k.reduced.buf ? k.reduced.buf : X;
-    const VkBuffer roles[kHalSetCount][4] = {
+// The resident ping-pong pair supplies the immutable source S and the final
+// destination. A single blur writes X directly into that destination. With
+// both scatter and bounce, X must survive the bounce, so use the destination
+// as bounce scratch B instead. The previous front remains valid for blending.
+void write_halation_sets(Ctx& c,Ctx::HalationKernel& k,bool resident,bool both) {
+    const auto S=(resident?c.frame.plane[c.frame.front]:k.work[kHalSrc]).surface->view;
+    const auto dest=resident?c.frame.plane[c.frame.front^1u].surface->view:S;
+    const auto X=(resident && !both)?dest:k.work[kHalX].surface->view;
+    const auto B=both?dest:S;
+    const auto SUM=k.work[kHalSum].surface->view,XT=k.work[kHalXT].surface->view;
+    const VkImageView L=k.reduced.surface ? k.reduced.surface->view : X;
+    const VkImageView roles[kHalSetCount][4] = {
         {S, X, S, S},     {S, XT, S, S},    {XT, X, XT, XT}, {X, SUM, X, XT},
-        {S, SUM, S, S},   {S, SUM, S, X},   {X, S, X, X},    {X, XT, X, X},
-        {XT, S, XT, XT},  {S, SUM, S, XT},  {X, SUM, X, S},
-        {S,L,S,S}, {X,L,X,X}, {L,XT,L,L}, {X,L,X,XT}, {S,L,S,XT},
+        {S, SUM, S, S},   {S, SUM, S, X},   {X, B, X, X},    {X, XT, X, X},
+        {XT, B, XT, XT},  {B, SUM, B, XT},  {X, SUM, X, B},
+        {S,L,S,S}, {X,L,X,X}, {L,XT,L,L}, {X,L,X,XT}, {B,L,B,XT},
         {L,SUM,L,L},
     };
-    std::array<VkDescriptorBufferInfo, kHalSetCount * 5> infos{};
+    std::array<VkDescriptorImageInfo, kHalSetCount * 5> infos{};
+    VkDescriptorBufferInfo constants{k.frame.buf,0,k.frame.cap};
     std::array<VkWriteDescriptorSet, kHalSetCount * 5> writes{};
     size_t n = 0;
     for (uint32_t s = 0; s < kHalSetCount; ++s) {
         const uint32_t bindingIds[5] = {0u, 1u, 2u, 3u, 27u};
         for (uint32_t i = 0; i < 5; ++i) {
-            infos[n] = VkDescriptorBufferInfo{i < 4 ? roles[s][i] : k.frame.buf, 0, VK_WHOLE_SIZE};
+            if(i<4) infos[n]={VK_NULL_HANDLE,roles[s][i],VK_IMAGE_LAYOUT_GENERAL};
             writes[n] = VkWriteDescriptorSet{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
             writes[n].dstSet = k.dsets[s];
             writes[n].dstBinding = bindingIds[i];
             writes[n].descriptorCount = 1;
-            writes[n].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-            writes[n].pBufferInfo = &infos[n];
+            writes[n].descriptorType = i<4 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            if(i<4) writes[n].pImageInfo=&infos[n];else writes[n].pBufferInfo=&constants;
             ++n;
         }
     }
@@ -3755,13 +3657,8 @@ bool halation_scatter_locked(Ctx& c, const HalationScatterRequest& r, double* ou
         d.reason = "bad-request";
         return false;
     }
-    // RESIDENT (#220): the source is already on the device and the result may
-    // stay there, so the host planes are not required -- and must not be, or a
-    // resident caller would have to keep a 300 MB f64 buffer alive for a pass
-    // that never touches it. The two banded host loops below collapse to one
-    // device-to-device copy each: ~50 ms of conversion and bus traffic per call
-    // at 12.5 MP, and this pass runs three times per frame (halation, the DIR
-    // diffusion, and every gaussian_blur_rgb caller).
+    // Resident passes read the current frame directly and reuse the destination
+    // for the final sweep. Only the host path needs staging.
     const bool resident = c.frame.open && c.frame.width == r.width &&
                           c.frame.height == r.height;
     const bool src_is_f32 = r.raw_rgb_f32 != nullptr;
@@ -3868,15 +3765,14 @@ bool halation_scatter_locked(Ctx& c, const HalationScatterRequest& r, double* ou
     }
     if (!(sigmaMax <= kHalMaxSigma)) { d.reason = "sigma-too-large"; return false; }
 
-    // Whole-frame residency: four packed f32 planes, each one storage range,
-    // checked against device storage ranges and the largest device-local heap.
+    // Bound the working set against the device-local heap. The R32F images
+    // do not consume storage buffer ranges.
     const uint32_t W = static_cast<uint32_t>(r.width), H = static_cast<uint32_t>(r.height);
     const VkDeviceSize frameBytes = static_cast<VkDeviceSize>(npix64) * kHalPixelBytes;
-    const VkDeviceSize workBytes = frameBytes * kHalWorkBuffers;
+    const VkDeviceSize workBytes = frameBytes * (resident ? (scatterActive && bounceActive ? 3u : 2u) : kHalWorkBuffers);
     const VkPhysicalDeviceLimits& lim = c.properties.limits;
     const uint32_t maxDim = std::max(W, H);
-    if (frameBytes > lim.maxStorageBufferRange ||
-        workBytes > c.largestHeapFor(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) ||
+    if (workBytes > c.largestHeapFor(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) ||
         (maxDim + kHalLineThreads - 1u) / kHalLineThreads > lim.maxComputeWorkGroupCount[0] ||
         (maxDim + kHalTransposeTile - 1u) / kHalTransposeTile >
             std::min(lim.maxComputeWorkGroupCount[0], lim.maxComputeWorkGroupCount[1]) ||
@@ -3895,24 +3791,11 @@ bool halation_scatter_locked(Ctx& c, const HalationScatterRequest& r, double* ou
 
     Ctx::HalationKernel& k = c.halation;
     if (!k.pipelineReady && !build_halation_pipeline(c, k)) { d.reason = "pipeline-failed"; return false; }
-    if (!c.ensureBuf(k.staging, stagingBytes)) { d.reason = "allocation-failed"; return false; }
+    if (!resident && !c.ensureBuf(k.staging, stagingBytes)) { d.reason = "allocation-failed"; return false; }
     if (!c.ensureBuf(k.frame, kHalFrameFloatCount * sizeof(float))) { d.reason = "allocation-failed"; return false; }
-    PointwiseChainDiagnostics scratchDiagnostics{};
-    // GPU-private if the device has such a type: these four are written and read
-    // only by the IIR/FIR sweeps, never by the host (the staging band above is
-    // what the host touches). Without the avoid mask, DEVICE_LOCAL on a
-    // unified-memory phone resolves to the first matching type, which is
-    // normally HOST_VISIBLE|HOST_COHERENT -- see findPreferredMemType.
-    for (ResidentBuf& b : k.work) {
-        if (!c.ensureResidentBuf(b, frameBytes,
-                                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                                     VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                 0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, false,
-                                 scratchDiagnostics,
-                                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
-            d.reason = "allocation-failed";
-            return false;
-        }
+    for(size_t i=0;i<k.work.size();++i) {
+        if(resident && (i==kHalSrc || (i==kHalX && !(scatterActive && bounceActive)))) continue;
+        if(!c.ensureImage(k.work[i],W,H)) {d.reason="allocation-failed";return false;}
     }
 
     // Per-channel sigma in pixels of one blur, as apply_halation_um derives it
@@ -3948,9 +3831,7 @@ bool halation_scatter_locked(Ctx& c, const HalationScatterRequest& r, double* ou
         const uint32_t count=mode==0 ? 1u : mode==1 ? 3u : uint32_t(std::max(bounces,0));
         for(uint32_t comp=0;comp<count;++comp) reducedNeeded |= reduction(mode,comp)>1;
     }
-    if(reducedNeeded && !c.ensureResidentBuf(k.reduced,frameBytes/4,
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,0,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,false,scratchDiagnostics,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {d.reason="allocation-failed";return false;}
+    if(reducedNeeded && !c.ensureImage(k.reduced,(W+1)/2,(H+1)/2)) {d.reason="allocation-failed";return false;}
     // The FIR/IIR split, in f64, exactly as gaussian_blur_plane_d dispatches it.
     // This decision is the HOST's alone: it selects which dispatches run, and
     // the shader reads it back from the table rather than recomputing it in
@@ -4059,7 +3940,7 @@ bool halation_scatter_locked(Ctx& c, const HalationScatterRequest& r, double* ou
             for (uint32_t b = 0; b < static_cast<uint32_t>(bounces); ++b) fill(4u + b, kHalSigmaBounce, b);
         }
     }
-    write_halation_sets(c, k);
+    write_halation_sets(c,k,resident,scatterActive && bounceActive);
     HalationPush push{};
     push.fullWidth = W;
     push.fullHeight = H;
@@ -4118,7 +3999,7 @@ bool halation_scatter_locked(Ctx& c, const HalationScatterRequest& r, double* ou
         ++dispatches;
     };
     // One separable blur into SUM. `fromScattered` selects the bounce sets
-    // that read the scattered image in X and use S as scratch.
+    // that read the scattered image in X and use the destination as scratch.
     bool firstBlur=true;
     auto blur = [&](uint32_t sigmaMode, uint32_t component, bool fromScattered) {
         push.clearAccumulator=firstBlur && (fc_gpu_optimizations()&FC_ACCUMULATOR_INIT);firstBlur=false;
@@ -4151,45 +4032,27 @@ bool halation_scatter_locked(Ctx& c, const HalationScatterRequest& r, double* ou
         if (anyIir) dispatch(yAcc, kHalOpLineYAccumulate, sigmaMode, component, W, H);
     };
 
-    fc_gpu_count(resident?FC_DEVICE_COPY:FC_IMAGE_UPLOAD,frameBytes);
-    fc_gpu_count(resident?FC_DEVICE_COPY:FC_INTERMEDIATE_READBACK,frameBytes);
-    const bool batchResident=resident && (fc_gpu_optimizations()&FC_HALATION_BATCH);
-    // Upload: rows [y0, y1) as packed f32 (the engine's deterministic parallel
-    // chunks, disjoint writes), one copy per band -- unless the frame is
-    // resident, in which case the plane is already device-side in the right
-    // format and one copy replaces the whole loop.
-    if (resident) {
-        const auto t0 = std::chrono::steady_clock::now();
-        if (!begin()) { d.reason = "dispatch-failed"; return false; }
-        barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
-                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-        VkBufferCopy whole{0, 0, frameBytes};
-        vkCmdCopyBuffer(k.cmd, c.frame.plane[c.frame.front].buf,
-                        k.work[kHalSrc].buf, 1, &whole);
-        if (!batchResident && !submit_wait()) { d.reason = "dispatch-failed"; return false; }
-        ++bands;
-        d.upload_ms += std::chrono::duration<double, std::milli>(
-                           std::chrono::steady_clock::now() - t0).count();
-    } else {
+    if(!resident) {
+        fc_gpu_count(FC_IMAGE_UPLOAD,frameBytes);
+        fc_gpu_count(FC_INTERMEDIATE_READBACK,frameBytes);
+    }
+    auto band=[&](uint32_t row,uint32_t rows) {
+        VkBufferImageCopy copy{};copy.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,3};
+        copy.imageOffset.y=int32_t(row);copy.imageExtent={W,rows,1};return copy;
+    };
+    if(!resident) {
         const auto t0 = std::chrono::steady_clock::now();
         for (uint32_t y0 = 0; y0 < H; y0 += bandRows) {
             const uint32_t rows = std::min(bandRows, H - y0);
             const size_t n = static_cast<size_t>(rows) * W * 3u;
             float* dst = static_cast<float*>(k.staging.mapped);
-            if (src_is_f32) {
-                std::memcpy(dst, r.raw_rgb_f32 + static_cast<size_t>(y0) * W * 3u,
-                            n * sizeof(float));
-            } else {
-                const double* src = r.raw_rgb + static_cast<size_t>(y0) * W * 3u;
-                parallel_for(0, static_cast<int>(n), [&](int lo, int hi) {
-                    for (int i = lo; i < hi; ++i) dst[i] = static_cast<float>(src[i]);
-                });
-            }
+            const size_t first=size_t(y0)*W*3;
+            for(size_t i=0;i<n;++i) dst[(i%3)*(n/3)+i/3]=src_is_f32?r.raw_rgb_f32[first+i]:float(r.raw_rgb[first+i]);
             if (!begin()) { d.reason = "dispatch-failed"; return false; }
             barrier(VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_WRITE_BIT,
                     VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-            VkBufferCopy upload{0, static_cast<VkDeviceSize>(y0) * rowBytes, static_cast<VkDeviceSize>(rows) * rowBytes};
-            vkCmdCopyBuffer(k.cmd, k.staging.buf, k.work[kHalSrc].buf, 1, &upload);
+            const auto upload=band(y0,rows);
+            vkCmdCopyBufferToImage(k.cmd,k.staging.buf,k.work[kHalSrc].surface->image,VK_IMAGE_LAYOUT_GENERAL,1,&upload);
             if (!submit_wait()) { d.reason = "dispatch-failed"; return false; }
             ++bands;
         }
@@ -4198,9 +4061,7 @@ bool halation_scatter_locked(Ctx& c, const HalationScatterRequest& r, double* ou
 
     // The whole pass, one submission.
     const auto gpuStart = std::chrono::steady_clock::now();
-    if (!batchResident && !begin()) { d.reason = "dispatch-failed"; return false; }
-    if(batchResident) barrier(VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT,
-                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT);
+    if(!begin()) {d.reason="dispatch-failed";return false;}
     if (scatterActive) {
         firstBlur=true;if(!(fc_gpu_optimizations()&FC_ACCUMULATOR_INIT)) dispatch(4, kHalOpClear, 0, 0, W, H);
         if (coreNeeded) blur(kHalSigmaCore, 0, false);
@@ -4216,46 +4077,30 @@ bool halation_scatter_locked(Ctx& c, const HalationScatterRequest& r, double* ou
         for (uint32_t b = 0; b < static_cast<uint32_t>(bounces); ++b) blur(kHalSigmaBounce, b, scatterActive);
         dispatch(scatterActive ? 10u : 5u, kHalOpBounceResolveRaw, 0, 0, W, H);
     }
-    const VkBuffer result = (scatterActive && bounceActive) ? k.work[kHalSrc].buf : k.work[kHalX].buf;
-    if (!batchResident && !submit_wait()) { d.reason = "dispatch-failed"; return false; }
+    if (!submit_wait()) { d.reason = "dispatch-failed"; return false; }
     d.gpu_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - gpuStart).count();
 
-    // Readback: rows [y0, y1) into the caller's f64 plane, one copy per band --
-    // or, resident, straight into the other half of the ping-pong, and the
-    // caller's f64 plane is never written because nobody is going to read it.
-    if (resident) {
-        const auto t0 = std::chrono::steady_clock::now();
-        if (!batchResident && !begin()) { d.reason = "dispatch-failed"; return false; }
-        barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
-                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-        VkBufferCopy whole{0, 0, frameBytes};
-        vkCmdCopyBuffer(k.cmd, result, c.frame.plane[c.frame.front ^ 1u].buf, 1, &whole);
-        if (!submit_wait()) { d.reason = "dispatch-failed"; return false; }
-        c.frame.front ^= 1u;
-        d.readback_ms += std::chrono::duration<double, std::milli>(
-                             std::chrono::steady_clock::now() - t0).count();
+    if(resident) {
+        c.frame.front^=1u;
     } else {
-        const auto t0 = std::chrono::steady_clock::now();
+        const auto t0=std::chrono::steady_clock::now();
         for (uint32_t y0 = 0; y0 < H; y0 += bandRows) {
             const uint32_t rows = std::min(bandRows, H - y0);
             if (!begin()) { d.reason = "dispatch-failed"; return false; }
             barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
                     VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-            VkBufferCopy readback{static_cast<VkDeviceSize>(y0) * rowBytes, 0, static_cast<VkDeviceSize>(rows) * rowBytes};
-            vkCmdCopyBuffer(k.cmd, result, k.staging.buf, 1, &readback);
+            const auto readback=band(y0,rows);
+            const auto* result=k.work[(scatterActive && bounceActive)?kHalSrc:kHalX].surface;
+            vkCmdCopyImageToBuffer(k.cmd,result->image,VK_IMAGE_LAYOUT_GENERAL,k.staging.buf,1,&readback);
             barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
                     VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
             if (!submit_wait()) { d.reason = "dispatch-failed"; return false; }
             const float* srcf = static_cast<const float*>(k.staging.mapped);
             const size_t n = static_cast<size_t>(rows) * W * 3u;
-            if (out_f32) {
-                std::memcpy(out_f32 + static_cast<size_t>(y0) * W * 3u, srcf,
-                            n * sizeof(float));
-            } else {
-                double* dst = out + static_cast<size_t>(y0) * W * 3u;
-                parallel_for(0, static_cast<int>(n), [&](int lo, int hi) {
-                    for (int i = lo; i < hi; ++i) dst[i] = static_cast<double>(srcf[i]);
-                });
+            const size_t first=size_t(y0)*W*3;
+            for(size_t i=0;i<n;++i) {
+                const float value=srcf[(i%3)*(n/3)+i/3];
+                if(out_f32) out_f32[first+i]=value;else out[first+i]=value;
             }
         }
         d.readback_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -4680,34 +4525,38 @@ void lab_close_gpu() {
 
 #ifdef SPK_ENABLE_VULKAN
 namespace spk::gpu {
-void lab_frame_open(FcGpuBufferView view,int w,int h) {
+void lab_frame_open(FcSurfaceView view,int w,int h) {
     std::lock_guard<std::mutex> lock(gpu_mutex());auto& c=ctx();
-    if(view.owner!=c.shared || !view.buffer || view.element!=FC_GPU_F32 || w<1 || h<1 || uint64_t(w)*h*12>view.bytes)
-        throw std::runtime_error("Invalid spatial buffer lease");
+    if(view.owner!=c.shared || !view.surface || view.element!=FC_GPU_F32 || w<1 || h<1 || uint64_t(w)*h*12>view.bytes)
+        throw std::runtime_error("Invalid spatial image lease");
     if(!c.frame.open && c.frame.width && (c.frame.width!=w || c.frame.height!=h)) {
         c.destroyScan();c.destroyHalation();
     }
-    const VkBuffer input=view.buffer;
-    if(!c.ok || c.frame.open || !ensure_frame(c,w,h,false)) throw std::runtime_error("Cannot open resident spatial frame");
+    auto* input=view.surface;
+    if(input->width!=uint32_t(w) || input->height!=uint32_t(h)) throw std::runtime_error("Spatial image shape mismatch");
+    if(!c.ok || c.frame.open) throw std::runtime_error("Cannot open resident spatial frame");
+    const bool handoff=fc_gpu_optimizations()&FC_IMAGE_HANDOFF;
+    const bool borrow=handoff && input!=c.frame.plane[0].surface && input!=c.frame.plane[1].surface;
+    // Do not allocate a spare plane just to swap it out for the borrowed input.
+    if(!c.ensureImage(c.frame.plane[1],w,h) || (!borrow && !c.ensureImage(c.frame.plane[0],w,h)))
+        throw std::runtime_error(fc_gpu_error());
     c.frame.width=w;c.frame.height=h;c.frame.front=0;
-    if(fc_gpu_optimizations()&FC_BUFFER_HANDOFF) {
-        if(input==c.frame.plane[1].buf) c.frame.front=1;
-        else if(input!=c.frame.plane[0].buf) {
-            c.frame.borrowedSlot.buf=input;c.frame.borrowedSlot.cap=uint64_t(w)*h*12;
-            std::swap(c.frame.plane[0],c.frame.borrowedSlot);c.frame.borrowed=true;
-        }
-    } else if(!fc_gpu_copy(c.shared,input,c.frame.plane[0].buf,uint64_t(w)*h*12)) throw std::runtime_error("Cannot import spatial frame");
+    if(borrow) {
+        c.frame.borrowedSlot.surface=input;c.frame.borrowedSlot.cap=uint64_t(w)*h*12;
+        std::swap(c.frame.plane[0],c.frame.borrowedSlot);c.frame.borrowed=true;
+    } else if(handoff) c.frame.front=input==c.frame.plane[1].surface?1:0;
+    else if(!fc_surface_copy(c.shared,input,c.frame.plane[0].surface)) throw std::runtime_error("Cannot import spatial frame");
     c.frame.open=true;
 }
-FcGpuBufferView lab_frame_result() {
+FcSurfaceView lab_frame_result() {
     std::lock_guard<std::mutex> lock(gpu_mutex());auto& c=ctx();
     if(!c.ok || !c.frame.open) throw std::runtime_error("Spatial frame missing");
-    return {c.shared,c.frame.plane[c.frame.front].buf,uint64_t(c.frame.width)*c.frame.height*12};
+    return {c.shared,c.frame.plane[c.frame.front].surface,uint64_t(c.frame.width)*c.frame.height*12};
 }
-FcGpuBufferView lab_frame_filtered() {
+FcSurfaceView lab_frame_filtered() {
     std::lock_guard<std::mutex> lock(gpu_mutex());auto& c=ctx();
     if(!c.ok || !c.frame.open) throw std::runtime_error("Spatial frame missing");
-    return {c.shared,c.frame.plane[c.frame.front^1u].buf,uint64_t(c.frame.width)*c.frame.height*12};
+    return {c.shared,c.frame.plane[c.frame.front^1u].surface,uint64_t(c.frame.width)*c.frame.height*12};
 }
 }
 #endif

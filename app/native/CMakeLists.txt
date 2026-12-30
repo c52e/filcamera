@@ -1,6 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
 project(filcamera_film LANGUAGES CXX)
-option(SPK_STORAGE_PROBES "Include rejected image storage experiment in test builds" OFF)
 get_filename_component(ROOT "${CMAKE_CURRENT_LIST_DIR}/../.." ABSOLUTE)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(ENGINE "${CMAKE_CURRENT_LIST_DIR}/engine")
@@ -34,17 +33,24 @@ function(spektra_shader NAME PINNED_SHA BINARY_SHA)
             COMMAND "${GLSLC}" --target-env=vulkan1.1 -O -fshader-stage=compute "${SOURCE}" -o "${SHADERS}/${NAME}.spv"
             COMMAND "${SPIRV_VAL}" --target-env vulkan1.1 "${SHADERS}/${NAME}.spv"
             COMMAND "${GLSLC}" --target-env=vulkan1.1 -O -fshader-stage=compute -mfmt=c "${SOURCE}" -o "${OUTPUT}"
-            DEPENDS "${SOURCE}" VERBATIM)
+            DEPENDS "${SOURCE}" "${ROOT}/gpu-runtime/rgb.glsl" VERBATIM)
     endif()
     set(SHADER_OUTPUTS ${SHADER_OUTPUTS} "${OUTPUT}" PARENT_SCOPE)
 endfunction()
 include(PinnedShaders.cmake)
-set(DENSITY_MODES 0 1)
-if(SPK_STORAGE_PROBES)
-    list(APPEND DENSITY_MODES 2)
-endif()
+set(FRAME_SHADER "${ENGINE}/gpu/filming_stage.comp")
+add_custom_command(OUTPUT "${SHADERS}/frame_spv.inc"
+    COMMAND "${GLSLC}" --target-env=vulkan1.1 -O -DFC_FRAME=1 "${FRAME_SHADER}" -o "${SHADERS}/frame.spv"
+    COMMAND "${SPIRV_VAL}" --target-env vulkan1.1 "${SHADERS}/frame.spv"
+    COMMAND "${GLSLC}" --target-env=vulkan1.1 -O -DFC_FRAME=1 -mfmt=c "${FRAME_SHADER}" -o "${SHADERS}/frame_spv.inc"
+    DEPENDS "${FRAME_SHADER}" "${ROOT}/gpu-runtime/rgb.glsl" VERBATIM)
+list(APPEND SHADER_OUTPUTS "${SHADERS}/frame_spv.inc")
+set(DENSITY_MODES R32F R16F)
 foreach(MODE IN LISTS DENSITY_MODES)
     foreach(STAGE IN ITEMS layers sample)
+        if(STAGE STREQUAL "sample" AND MODE STREQUAL "R32F")
+            continue() # Both formats use the same sampled image shader.
+        endif()
         if(STAGE STREQUAL "layers")
             set(SOURCE "${ENGINE}/gpu/filming_stage.comp")
         else()
@@ -52,10 +58,10 @@ foreach(MODE IN LISTS DENSITY_MODES)
         endif()
         set(OUTPUT "${SHADERS}/density_${STAGE}${MODE}.inc")
         add_custom_command(OUTPUT "${OUTPUT}"
-            COMMAND "${GLSLC}" --target-env=vulkan1.1 -O -DDENSITY_STORAGE=${MODE} -fshader-stage=compute "${SOURCE}" -o "${SHADERS}/density_${STAGE}${MODE}.spv"
+            COMMAND "${GLSLC}" --target-env=vulkan1.1 -O -DDENSITY_STORAGE -DDENSITY_${MODE} -fshader-stage=compute "${SOURCE}" -o "${SHADERS}/density_${STAGE}${MODE}.spv"
             COMMAND "${SPIRV_VAL}" --target-env vulkan1.1 "${SHADERS}/density_${STAGE}${MODE}.spv"
-            COMMAND "${GLSLC}" --target-env=vulkan1.1 -O -DDENSITY_STORAGE=${MODE} -fshader-stage=compute -mfmt=c "${SOURCE}" -o "${OUTPUT}"
-            DEPENDS "${SOURCE}" VERBATIM)
+            COMMAND "${GLSLC}" --target-env=vulkan1.1 -O -DDENSITY_STORAGE -DDENSITY_${MODE} -fshader-stage=compute -mfmt=c "${SOURCE}" -o "${OUTPUT}"
+            DEPENDS "${SOURCE}" "${ROOT}/gpu-runtime/rgb.glsl" VERBATIM)
         list(APPEND SHADER_OUTPUTS "${OUTPUT}")
     endforeach()
 endforeach()
@@ -63,12 +69,12 @@ add_custom_command(OUTPUT "${SHADERS}/full_spv.inc"
     COMMAND "${GLSLC}" --target-env=vulkan1.1 -O "${ENGINE}/adapter/full.comp" -o "${SHADERS}/full.spv"
     COMMAND "${SPIRV_VAL}" --target-env vulkan1.1 "${SHADERS}/full.spv"
     COMMAND "${GLSLC}" --target-env=vulkan1.1 -O -mfmt=c "${ENGINE}/adapter/full.comp" -o "${SHADERS}/full_spv.inc"
-    DEPENDS "${ENGINE}/adapter/full.comp" VERBATIM)
+    DEPENDS "${ENGINE}/adapter/full.comp" "${ROOT}/gpu-runtime/rgb.glsl" VERBATIM)
 add_custom_command(OUTPUT "${SHADERS}/full_relaxed_spv.inc"
     COMMAND "${GLSLC}" --target-env=vulkan1.1 -O -DFC_RELAXED=1 "${ENGINE}/adapter/full.comp" -o "${SHADERS}/full_relaxed.spv"
     COMMAND "${SPIRV_VAL}" --target-env vulkan1.1 "${SHADERS}/full_relaxed.spv"
     COMMAND "${GLSLC}" --target-env=vulkan1.1 -O -DFC_RELAXED=1 -mfmt=c "${ENGINE}/adapter/full.comp" -o "${SHADERS}/full_relaxed_spv.inc"
-    DEPENDS "${ENGINE}/adapter/full.comp" VERBATIM)
+    DEPENDS "${ENGINE}/adapter/full.comp" "${ROOT}/gpu-runtime/rgb.glsl" VERBATIM)
 add_custom_target(spektra_shaders DEPENDS ${SHADER_OUTPUTS} "${SHADERS}/full_spv.inc" "${SHADERS}/full_relaxed_spv.inc")
 
 add_library(filmcamera_gpu SHARED IMPORTED)
@@ -82,9 +88,6 @@ target_include_directories(spektra_core PUBLIC "${ENGINE}" "${ENGINE}/adapter" "
 target_compile_features(spektra_core PUBLIC cxx_std_17)
 target_compile_options(spektra_core PUBLIC -O2 -UNDEBUG)
 target_compile_definitions(spektra_core PUBLIC _USE_MATH_DEFINES PRIVATE SPK_ENABLE_VULKAN)
-if(SPK_STORAGE_PROBES)
-    target_compile_definitions(spektra_core PUBLIC SPK_STORAGE_PROBES)
-endif()
 find_package(Threads REQUIRED)
 target_link_libraries(spektra_core PUBLIC filmcamera_gpu vulkan android log Threads::Threads)
 add_library(filcamera_film SHARED bridge.cpp)

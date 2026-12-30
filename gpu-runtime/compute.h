@@ -11,10 +11,10 @@ inline void check(VkResult r,const char* label) {if(r!=VK_SUCCESS) throw std::ru
 struct Buffer {
     FcGpuContext* g;
     VkBuffer buffer{};VkDeviceMemory memory{};void* mapped=nullptr;VkDeviceSize bytes;
-    Buffer(FcGpuContext* context,VkDeviceSize size,bool host):g(context),bytes(size) {
+    Buffer(FcGpuContext* context,VkDeviceSize size,bool host,bool transferOnly=false):g(context),bytes(size) {
         try {
-            if(!size || size>g->properties.limits.maxStorageBufferRange) throw std::runtime_error("GPU buffer size unsupported");
-            VkBufferCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};ci.size=size;ci.usage=VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_TRANSFER_SRC_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+            if(!size || (!transferOnly && size>g->properties.limits.maxStorageBufferRange)) throw std::runtime_error("GPU buffer size unsupported");
+            VkBufferCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};ci.size=size;ci.usage=(transferOnly?0:VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)|VK_BUFFER_USAGE_TRANSFER_SRC_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT;
             check(vkCreateBuffer(g->device,&ci,nullptr,&buffer),"create GPU buffer");
             VkMemoryRequirements req;vkGetBufferMemoryRequirements(g->device,buffer,&req);
             uint32_t type=UINT32_MAX;const auto required=host?(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT):VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
@@ -68,7 +68,7 @@ public:
         fence={};pool={};descriptors={};pipeline={};layout={};setLayout={};shader={};
     }
     void run(const std::vector<VkDescriptorBufferInfo>& infos,const void* push,uint32_t pushBytes,uint32_t invocations,
-             const std::vector<VkDescriptorImageInfo>& images={},const VkImageMemoryBarrier* imageBarrier=nullptr) {
+             const std::vector<VkDescriptorImageInfo>& images={}) {
         if(infos.size()!=types.size()) throw std::runtime_error("Compute descriptor count mismatch");
         const uint32_t groups=(invocations+groupSize-1)/groupSize;
         if(!groups) throw std::runtime_error("Empty compute dispatch");
@@ -79,7 +79,6 @@ public:
         vkUpdateDescriptorSets(g->device,writes.size(),writes.data(),0,nullptr);
         check(vkResetCommandBuffer(command,0),"reset command");check(vkResetFences(g->device,1,&fence),"reset fence");
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};bi.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;check(vkBeginCommandBuffer(command,&bi),"begin command");
-        if(imageBarrier) vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,0,nullptr,0,nullptr,1,imageBarrier);
         VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};barrier.srcAccessMask=VK_ACCESS_HOST_WRITE_BIT|VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_TRANSFER_WRITE_BIT;barrier.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT;
         vkCmdPipelineBarrier(command,VK_PIPELINE_STAGE_HOST_BIT|VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,1,&barrier,0,nullptr,0,nullptr);
         vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_COMPUTE,pipeline);vkCmdBindDescriptorSets(command,VK_PIPELINE_BIND_POINT_COMPUTE,layout,0,1,&set,0,nullptr);vkCmdPushConstants(command,layout,VK_SHADER_STAGE_COMPUTE_BIT,0,pushBytes,push);vkCmdDispatch(command,gx,gy,1);

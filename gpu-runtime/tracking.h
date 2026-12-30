@@ -12,3 +12,4 @@
 #define vkDestroyCommandPool fc_vkDestroyCommandPool
 #define vkBeginCommandBuffer fc_vkBeginCommandBuffer
 #define vkEndCommandBuffer fc_vkEndCommandBuffer
+#define vkUpdateDescriptorSets fc_vkUpdateDescriptorSets

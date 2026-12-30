@@ -15,8 +15,7 @@ public:
     DensityStorage(const DensityStorage&)=delete;
     bool matches(FcGpuContext*,uint32_t,uint32_t,int) const;
     FcGpuPlaneView view() const;
-    std::shared_ptr<fc::Buffer> completedScratch() const;
-    void layers(FcGpuBufferView source,const float* curves,size_t count,const void* push,size_t pushBytes);
-    uint32_t sample(FcGpuBufferView output,const float* cells,size_t count,const void* push,size_t pushBytes);
+    void layers(FcSurfaceView source,const float* curves,size_t count,const void* push,size_t pushBytes);
+    uint32_t sample(FcSurfaceView output,const float* cells,size_t count,const void* push,size_t pushBytes);
 };
 }

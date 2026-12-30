@@ -57,6 +57,7 @@ def build():
     shutil.copy2(work/'build/gpu-runtime/libfilmcamera_gpu.so',dest.parent/'libfilmcamera_gpu.so')
     sha=lambda p:hashlib.sha256(p.read_bytes()).hexdigest()
     manifest=dict(librarySha256=sha(dest),shaderSha256=sha(work/'raw.spv'),sources={p.relative_to(ROOT).as_posix():sha(p) for p in (ROOT/'raw-vulkan').rglob('*') if p.is_file() and 'build' not in p.relative_to(ROOT/'raw-vulkan').parts})
+    manifest['sources']['app/native/engine/runtime/memory_budget.h']=sha(ROOT/'app/native/engine/runtime/memory_budget.h')
     manifest['runtimeSha256']=sha(dest.parent/'libfilmcamera_gpu.so')
     manifest['sources'].update({p.relative_to(ROOT).as_posix():sha(p) for p in (ROOT/'gpu-runtime').iterdir() if p.is_file()})
     (work/'manifest.json').write_text(json.dumps(manifest,indent=2))

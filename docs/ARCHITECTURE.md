@@ -13,6 +13,25 @@ Capture: Camera2 RAW → full calibration/demosaic → framing, ProPhoto and ori
 readback → JPG 95. Intermediate floating-point images remain GPU-resident. A cropped
 input still spans a simulated 36 mm long-edge film frame.
 
+GPU frames use optimal-tiling R32F array images. RAW stores CFA and green in
+two layers of one image and RGB in three layers per image. The film engine
+borrows the prepared input by ID, meters it on the GPU and alternates writable
+images for spatial effects. Halation reuses the destination for its last sweep.
+Grain reads nine density layers in R16F when supported and R32F otherwise.
+Completed R32F surfaces return to a worker-local pool limited to three idle
+images and 256 MiB. Only exact dimensions and layer counts can be reused.
+New images transition to GENERAL in the next serialized worker submission.
+A failed submission leaves the transition pending. The shared native budget
+charges actual image allocation sizes until destruction, including idle images.
+Nine-layer density images stay outside that pool. Automatic format selection
+checks array layers, extent and resource size before building the film cache key.
+Allocation failures propagate without retrying at higher precision.
+
+Uploads, small statistics and tables, FFT workspaces and the final packed RGBA8
+output still use buffers. Their descriptor ranges must fit the device limit.
+The explicit host RGB API for DNG thumbnails, LUT baking and numerical checks
+copies layers through transfer memory and interleaves them on the CPU.
+
 RAW calibration now includes GPU opposed-channel highlight reconstruction before
 lens shading and demosaic. It uses sensor-white saturation masks and nearby valid
 samples to estimate clipped colors; original DNG data are unchanged. The prepared

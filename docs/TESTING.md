@@ -12,6 +12,26 @@ viewfinder controls, capture and darkroom copy saving. Run with an authorized co
 sh ./gradlew :app:connectedDebugAndroidTest
 ```
 
+`ImagePipelineTest` exercises native and scaled RAW output, rotation, the
+film cache and both density precision policies on synthetic data. It caps the
+worker's reported storage buffer range at 128 MiB and checks actual descriptor
+writes, RAW submission and wait counts, and memory accounting across reuse
+and release. The driver and available memory are unchanged.
+For the 4080 x 3072 regression, use a device with enough GPU memory and run
+
+```sh
+adb shell am instrument -w -e fullSensor true -e class io.github.c52e.filcamera.ImagePipelineTest io.github.c52e.filcamera.debug.test/androidx.test.runner.AndroidJUnitRunner
+```
+
+Run both large-image regressions on a device with several GiB available.
+The 4096 x 4112 bitmap test checks conversion against Android color management
+around pixel 2^24 and verifies seed-dependent grain on both sides. The 7032 x
+4688 test checks halation row consistency separately.
+
+```sh
+adb shell am instrument -w -e largePhotoRegression true -e class io.github.c52e.filcamera.LargePhotoGpuTest io.github.c52e.filcamera.debug.test/androidx.test.runner.AndroidJUnitRunner
+```
+
 The capture/edit acceptance test requires camera permission and adds one photo and
 two darkroom copies. With automatic gallery saving off, batch saving still works
 and repeating the batch reuses the gallery copy. The test saves a darkroom copy

@@ -82,6 +82,7 @@ typedef struct {
     int32_t  width;
     int32_t  height;
     int32_t  color_space; /* spk_color_space of `data` (e.g. linear ProPhoto/ACES) */
+    uint64_t gpu_image;   /* optional resident input handle, mutually exclusive with data */
 } spk_image;
 
 /* Output color spaces (io.output_color_space). */

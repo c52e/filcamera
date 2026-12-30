@@ -15,7 +15,7 @@ namespace audit {
 struct FilmCacheKey {
     uint64_t inputImage=0;
     uint32_t width=0,height=0,seed=0,optimizations=0,workgroup=0;
-    int storage=0;
+    int storage=FC_DENSITY_AUTO;
     bool relaxed=false,dirSpatial=false;
     float filmDiffusionStrength=0,grainStrength=0,halationStrength=0;
     float exposure=0,captureEv=0,gamma=1;
@@ -50,6 +50,7 @@ public:
     Session& operator=(const Session&)=delete;
     std::vector<float> table, auxiliary;
     // Borrowed only for the synchronous JNI render; never retained across requests.
+    uint32_t frameWidth=0;
     void* rgbaTarget=nullptr;
     bool rgbaReady=false;
     float captureEv=0;
@@ -57,11 +58,11 @@ public:
     int scannerWidth=0;
     float scannerSigma=0,scannerAmount=0;
     bool spatialResident=false,spatialStarted=false;
-    FcGpuBufferView deviceView() const;
-    void importDevice(FcGpuBufferView source,size_t bytes);
-    void importBlend(FcGpuBufferView source,FcGpuBufferView filtered,size_t bytes);
+    FcSurfaceView deviceView() const;
+    void importDevice(FcSurfaceView source,size_t bytes);
+    void importBlend(FcSurfaceView source,FcSurfaceView filtered,size_t bytes);
     void checkpoint();
-    void blendCheckpoint(FcGpuBufferView target,float amount);
+    void blendCheckpoint(FcSurfaceView target,float amount);
     void configureFilmCache(const FilmCacheKey* key);
     bool filmCacheEnabled() const {return filmCacheEnabled_;}
     bool reuseFilm(size_t count);

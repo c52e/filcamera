@@ -24,13 +24,16 @@ extern "C" bool fc_gpu_meter(uint64_t imageId,double* ev) noexcept {
         for(int y=0;y<oh;++y) for(int x=0;x<ow;++x) {const double xx=(double(x)/ow-.5)*ow/std::max(ow,oh),yy=(double(y)/oh-.5)*oh/std::max(ow,oh);const double v=std::exp(-(xx*xx+yy*yy)/(.08));weights[size_t(y)*ow+x]=v;weightSum+=v;}
         for(double v:weights) parameters.push_back(float(v/weightSum));
         {
-            fc::Buffer horizontal(g,uint64_t(ow)*h*12,false),constants(g,parameters.size()*4,true),result(g,oh*4,true);
+            auto horizontal=fc::surface(g,ow,h);
+            if(!horizontal) throw std::runtime_error(fc_gpu_error());
+            fc::Buffer constants(g,parameters.size()*4,true),result(g,oh*4,true);
             std::memcpy(constants.mapped,parameters.data(),parameters.size()*4);
             fc_gpu_count(FC_CONSTANT_UPLOAD,parameters.size()*4);
-            fc::Compute compute(g,meter_spv,sizeof(meter_spv),4,28);
+            fc::Compute compute(g,meter_spv,sizeof(meter_spv),4,28,{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER});
             struct Push {uint32_t w,h,ow,oh;int32_t rx,ry;uint32_t op;} push{uint32_t(w),uint32_t(h),uint32_t(ow),uint32_t(oh),rx,ry,0};
-            const std::vector<VkDescriptorBufferInfo> bindings{{image->buffer,0,image->bytes},horizontal.descriptor(),constants.descriptor(),result.descriptor()};
-            compute.run(bindings,&push,sizeof(push),ow*h*3);push.op=1;compute.run(bindings,&push,sizeof(push),oh);
+            const std::vector<VkDescriptorBufferInfo> bindings{{},{},constants.descriptor(),result.descriptor()};
+            const std::vector<VkDescriptorImageInfo> images{image->surface->descriptor(),horizontal->descriptor(),{},{}};
+            compute.run(bindings,&push,sizeof(push),ow*h*3,images);push.op=1;compute.run(bindings,&push,sizeof(push),oh,images);
             double value=0;for(int i=0;i<oh;++i) value+=static_cast<float*>(result.mapped)[i];
             fc_gpu_count(FC_STATISTIC_READBACK,oh*4);
             *ev=-std::log2(value/.184);if(std::isinf(*ev)) *ev=0;

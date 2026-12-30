@@ -637,7 +637,7 @@ void expose_impl(const Src& src, int width, int height,
         params.bw_exposure_correction == 1.0;        // b/w correction gate
     const char* audit_mode=std::getenv("FILMCAMERA_GPU_CAM16");
     if(audit_mode && std::string(audit_mode)=="1") {
-        if(params.allow_gpu_filming || !gpu_rgb_f32 || gpu_rgb_f64)
+        if(params.allow_gpu_filming || (!gpu_rgb_f32 && !audit::Session::current().inputImage) || gpu_rgb_f64)
             throw std::runtime_error("spatial exposure requires direct FP32 input");
         if (L < 4 || L > 256 || !std::isfinite(gpu_gain) || gpu_gain <= 0 ||
             !std::isfinite(exp_mult) || exp_mult <= 0)

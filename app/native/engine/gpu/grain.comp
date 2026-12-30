@@ -1,7 +1,6 @@
 #version 450
-#if DENSITY_STORAGE == 1
-#extension GL_EXT_shader_16bit_storage : require
-#endif
+#extension GL_GOOGLE_include_directive : require
+#include "../../../../gpu-runtime/rgb.glsl"
 // SPDX-FileCopyrightText: 2026 Spektrafilm Android contributors
 // SPDX-License-Identifier: GPL-3.0-only
 //
@@ -53,16 +52,20 @@ layout(local_size_x=64,local_size_x_id=0) in;
 // density_cmy_layers, npix * ncells, index p * ncells + k. k is the flattened
 // (sublayer, channel) cell in the host's order. WHOLE FRAME, not a slice -- the
 // blur reads neighbours, so a sliced upload would need a halo.
-#if DENSITY_STORAGE == 1
-layout(std430,binding=0) readonly buffer InBuf {float16_t density[];};
-#elif DENSITY_STORAGE == 2
+#ifdef DENSITY_STORAGE
 layout(binding=0) uniform sampler2DArray density_image;
 #else
 layout(std430, binding = 0) readonly  buffer InBuf  { float density[]; };
 #endif
 // Accumulated grain, npix * 3. The host does the /n_sub, the -= density_min and
 // the final blur: those are frame-level parameters, not per-pixel work.
-layout(std430, binding = 1) writeonly buffer OutBuf { float grain_out[]; };
+#ifdef DENSITY_STORAGE
+layout(r32f,binding=1) writeonly uniform image2DArray grain_out;
+#define WRITE_GRAIN(i,v) FC_WRITE(grain_out,i,v)
+#else
+layout(std430,binding=1) writeonly buffer OutBuf {float host_out[];};
+#define WRITE_GRAIN(i,v) host_out[i]=v
+#endif
 // Per-cell constants, CELL_STRIDE floats each:
 //   0 dmin, 1 dmax, 2 n_ppp, 3 uniformity, 4 od_particle, 5 channel,
 //   6 seed_base (bit-cast uint), 7 radius, 8..14 kernel taps, 15 random stream.
@@ -125,7 +128,7 @@ float sample_cell(uint k, uint gp, uint b, bool count, inout uint outside) {
     // probability_of_development, clipped exactly as grain.py does. The clip
     // keeps p strictly inside (0,1), so the CPU's p<=0 and p>=1 early-outs are
     // unreachable and need no branch here.
-#if DENSITY_STORAGE == 2
+#ifdef DENSITY_STORAGE
     float d=texelFetch(density_image,ivec3(gp%pc.width,gp/pc.width,k),0).r+dmin;
 #else
     float d = float(density[gp * pc.ncells + k]) + dmin;
@@ -210,9 +213,9 @@ void main() {
         acc[ch] += g;
     }
 
-    grain_out[local_p * 3u + 0u] = acc[0]-pc.subtract_r;
-    grain_out[local_p * 3u + 1u] = acc[1]-pc.subtract_g;
-    grain_out[local_p * 3u + 2u] = acc[2]-pc.subtract_b;
+    WRITE_GRAIN(local_p * 3u + 0u,acc[0]-pc.subtract_r);
+    WRITE_GRAIN(local_p * 3u + 1u,acc[1]-pc.subtract_g);
+    WRITE_GRAIN(local_p * 3u + 2u,acc[2]-pc.subtract_b);
     // One atomic per pixel at most, and only when something fell outside.
     if (outside > 0u) atomicAdd(counters.out_of_branch, outside);
 }

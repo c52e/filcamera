@@ -1,7 +1,7 @@
 #pragma once
 #include "resident.h"
 #include "gpu/vulkan_compute.h"
-namespace spk::gpu {void lab_frame_open(FcGpuBufferView,int,int);FcGpuBufferView lab_frame_result();FcGpuBufferView lab_frame_filtered();}
+namespace spk::gpu {void lab_frame_open(FcSurfaceView,int,int);FcSurfaceView lab_frame_result();FcSurfaceView lab_frame_filtered();}
 namespace spk {
 struct ResidentSpatial {
     int w,h;

@@ -75,7 +75,7 @@ class VulkanRawDeveloper(private val maxPixels: Int=3_000_000,
         val bytes=ByteBuffer.allocateDirect(((count+3)/4*4).toInt())
         bytes.put(frame.bytes.duplicate().apply { limit(position()+count.toInt()) });bytes.rewind()
         if(Thread.currentThread().isInterrupted) throw InterruptedException()
-        val storage=if(resident) null else NativeBuffer.allocate(w*h*12);val output=storage?.pixels;val timings=DoubleArray(20);val image=LongArray(1)
+        val storage=if(resident) null else NativeBuffer.allocate(w*h*12);val output=storage?.pixels;val timings=DoubleArray(22);val image=LongArray(1)
         try {
         val prepared=SystemClock.elapsedRealtimeNanos()
         val device=process(bytes,p.toIntArray(),output,timings,image)
@@ -90,7 +90,8 @@ class VulkanRawDeveloper(private val maxPixels: Int=3_000_000,
             "imageReadbackBytes" to if(resident) 0L else w.toLong()*h*12,"statisticReadbackBytes" to 8,
             "highlightReconstruction" to if(reconstructHighlights) "opposed-cfa-v1" else "off",
             "highlightGpuMs" to timings[17],"highlightScratchBytes" to timings[18].toLong(),
-            "highlightClipped" to (timings[19]!=0.0))
+            "highlightClipped" to (timings[19]!=0.0),"deviceStorageBufferRange" to timings[20].toLong(),
+            "largestBufferRange" to timings[21].toLong(),"rgbStorage" to "r32f-array")
         return FilmInput(if(rotation==90 || rotation==270) h else w,if(rotation==90 || rotation==270) w else h,storage,image[0])
         } catch(e: Throwable) {if(image[0]!=0L) dropImage(image[0]);storage?.close();throw e}
     }

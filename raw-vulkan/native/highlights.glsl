@@ -88,11 +88,11 @@ void highlights(uint pass,uint x,uint y) {
         if(!inside || p[52]==0) return;
         uint channel=p[16+site(int(x),int(y))];float v=c(int(x),int(y));
         if(v>=clipAt(int(x),int(y))) v=max(v,opposing(int(x),int(y),color3(channel))+f(p[49]+color3(channel)));
-        green[y*p[0]+x]=v; // separate destination: no read/write neighborhood races
+        imageStore(mosaic,ivec3(x,y,1),vec4(v)); // separate destination: no read/write neighborhood races
     } else if(pass==11) {
         if(!inside) return;
-        uint index=y*p[0]+x,channel=p[16+site(int(x),int(y))];
-        float v=p[52]==0 ? cfa[index] : green[index];
-        cfa[index]=v*shade(channel,x,y);
+        uint channel=p[16+site(int(x),int(y))];
+        float v=imageLoad(mosaic,ivec3(x,y,p[52]==0 ? 0 : 1)).x;
+        imageStore(mosaic,ivec3(x,y,0),vec4(v*shade(channel,x,y)));
     }
 }

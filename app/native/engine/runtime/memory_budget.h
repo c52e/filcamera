@@ -376,12 +376,10 @@ inline void MemoryReservation::reset() noexcept {
     owner->release(released_bytes, released_domain, released_stage);
 }
 
-// Constructed before the first process-global AllocationRegistry that requests
-// it, so static destruction releases registry entries before this coordinator.
-inline MemoryBudget& process_memory_budget() noexcept {
-    static MemoryBudget budget;
-    return budget;
-}
+// Film and RAW use separate DSOs. The shared GPU runtime owns the single
+// coordinator so pooled images and film allocations obey the same limit.
+extern "C" MemoryBudget* fc_process_memory_budget() noexcept;
+inline MemoryBudget& process_memory_budget() noexcept { return *fc_process_memory_budget(); }
 
 }  // namespace spk::memory
 

@@ -1,5 +1,4 @@
 #include "compute.h"
-#include <numeric>
 #include "bitmap_spv.h"
 #include <android/bitmap.h>
 #include <jni.h>
@@ -34,30 +33,24 @@ extern "C" JNIEXPORT jlong JNICALL Java_io_github_c52e_filcamera_rawvulkan_Vulka
         void* destination=readback?env->GetDirectBufferAddress(readback):nullptr;
         require(!readback || (destination && env->GetDirectBufferCapacity(readback)==int64_t(bytes)),"Invalid bitmap test readback");
         Context context;auto* gpu=context.gpu;
-        fc::Buffer output(gpu,bytes,true),source(gpu,uint64_t(info.stride)*info.height,true),status(gpu,4,true);
+        fc::Buffer source(gpu,uint64_t(info.stride)*info.height,true),status(gpu,4,true);
         {Pixels pixels(env,bitmap);std::memcpy(source.mapped,pixels.data,size_t(source.bytes));}
         *static_cast<uint32_t*>(status.mapped)=0;
         struct Push {uint32_t width,height,stride,half;float r[4],g[4],b[4];} push{info.width,info.height,info.stride/4,uint32_t(half),{m[0],m[1],m[2],0},{m[3],m[4],m[5],0},{m[6],m[7],m[8],0}};
-        {
-            fc::Compute compute(gpu,bitmap_spv,sizeof(bitmap_spv),3,sizeof(push));
-            const uint64_t alignment=std::max<VkDeviceSize>(1,gpu->properties.limits.minStorageBufferOffsetAlignment);
-            const uint64_t rowStep=std::lcm(alignment/std::gcd(alignment,uint64_t(info.stride)),
-                                           alignment/std::gcd(alignment,uint64_t(info.width)*12));
-            const uint32_t rows=uint32_t((4u*1024u*1024u/info.width)/rowStep*rowStep);
-            require(rows>0,"Bitmap chunk alignment unsupported");
-            for(uint32_t row=0;row<info.height;row+=rows) {
-                push.height=std::min(rows,info.height-row);
-                VkDescriptorBufferInfo src{source.buffer,uint64_t(row)*info.stride,uint64_t(push.height)*info.stride};
-                VkDescriptorBufferInfo dst{output.buffer,uint64_t(row)*info.width*12,uint64_t(push.height)*info.width*12};
-                compute.run({src,dst,status.descriptor()},&push,sizeof(push),info.width*push.height);
-            }
-        }
+        auto out=fc::surface(gpu,info.width,info.height);
+        require(out.get(),fc_gpu_error());
+        fc::Compute compute(gpu,bitmap_spv,sizeof(bitmap_spv),3,sizeof(push),
+            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER});
+        compute.run({source.descriptor(),{},status.descriptor()},&push,sizeof(push),info.width*info.height,
+                    {{},out.get()->descriptor(),{}});
         fc_gpu_count(FC_IMAGE_UPLOAD,source.bytes);fc_gpu_count(FC_STATISTIC_READBACK,4);
         require(*static_cast<uint32_t*>(status.mapped)==0,"Nonfinite bitmap input");
-        if(destination) {std::memcpy(destination,output.mapped,size_t(bytes));fc_gpu_count(FC_INTERMEDIATE_READBACK,bytes);}
-        FcGpuImage image{output.buffer,output.memory,output.mapped,output.bytes,info.width,info.height,1};
-        const uint64_t id=fc_gpu_adopt(gpu,&image);require(id!=0,fc_gpu_error());
-        output.buffer={};output.memory={};output.mapped=nullptr;
+        if(destination) {
+            if(!fc_surface_transfer(gpu,out.get(),destination,false)) throw std::runtime_error(fc_gpu_error());
+            fc_gpu_count(FC_INTERMEDIATE_READBACK,bytes);
+        }
+        FcGpuImage image{out.get(),bytes,info.width,info.height,1};
+        const uint64_t id=fc_gpu_adopt(gpu,&image);require(id!=0,fc_gpu_error());out.release();
         return static_cast<jlong>(id);
     } catch(const std::bad_alloc&) {
         if(!env->ExceptionCheck()) env->ThrowNew(env->FindClass("java/lang/OutOfMemoryError"),"GPU bitmap conversion allocation failed");

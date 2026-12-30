@@ -1,7 +1,9 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
+#include "../../gpu-runtime/rgb.glsl"
 layout(local_size_x=64) in;
 layout(binding=0,std430) readonly buffer Source {uint source[];};
-layout(binding=1,std430) writeonly buffer Target {float target[];};
+layout(r32f,binding=1) writeonly uniform image2DArray target;
 layout(binding=2,std430) buffer Status {uint invalid;};
 layout(push_constant) uniform Push {uint width,height,stride,halfFloat;vec4 row0,row1,row2;} p;
 float linearize(float x) {
@@ -20,5 +22,5 @@ void main() {
     float r=p.row0.x*rgb.r+p.row0.y*rgb.g+p.row0.z*rgb.b;
     float g=p.row1.x*rgb.r+p.row1.y*rgb.g+p.row1.z*rgb.b;
     float b=p.row2.x*rgb.r+p.row2.y*rgb.g+p.row2.z*rgb.b;
-    target[i*3u]=clamp(r,0.0,1.0);target[i*3u+1u]=clamp(g,0.0,1.0);target[i*3u+2u]=clamp(b,0.0,1.0);
+    FC_WRITE(target, i*3u, clamp(r,0.0,1.0));FC_WRITE(target, i*3u+1u, clamp(g,0.0,1.0));FC_WRITE(target, i*3u+2u, clamp(b,0.0,1.0));
 }
