@@ -42,18 +42,22 @@ layout(local_size_x=64,local_size_x_id=0) in;
 #if defined(DENSITY_STORAGE) || defined(FC_FRAME)
 layout(r32f,binding=0) readonly uniform image2DArray src;
 #define READ_SRC(i) FC_READ(src,i)
+#define READ_PIXEL(c) FC_READ_XY(src, xy, c)
 #else
 layout(std430,binding=0) readonly buffer InBuf {float host_src[];};
 #define READ_SRC(i) host_src[i]
+#define READ_PIXEL(c) host_src[p * 3u + uint(c)]
 #endif
 // NOT writeonly: MODE_UNSHARP reads the plane it writes (the sharpened result
 // is a function of the original, which lives in the destination half).
 #ifdef FC_FRAME
 layout(r32f,binding=1) uniform image2DArray dst;
 #define WRITE_DST(i,v) FC_WRITE(dst,i,v)
+#define WRITE_PIXEL(c,v) FC_WRITE_XY(dst, xy, c, v)
 #else
 layout(std430,binding=1) buffer OutBuf {float host_dst[];};
 #define WRITE_DST(i,v) host_dst[i]=v
+#define WRITE_PIXEL(c,v) host_dst[p * 3u + uint(c)]=v
 #endif
 // The tc_lut in MODE_EXPOSE; the SECOND PLANE in MODE_MIX and MODE_UNSHARP.
 layout(std430, binding = 2) readonly  buffer TcLut  { float tc_lut[]; };
@@ -253,13 +257,17 @@ void main() {
 
     if (group >= pc.total_groups) return;
     uint p = group * WG + gl_LocalInvocationID.x;
+#if defined(DENSITY_STORAGE) || defined(FC_FRAME)
+    uint width = uint(imageSize(src).x);
+    ivec2 xy = ivec2(p % width, p / width);
+#endif
 
     if (pc.mode == MODE_SUBC) {
         // Per PIXEL: three components each, so the channel index is meaningful.
         if (p >= pc.npix) return;
-        WRITE_DST(p * 3u + 0u,finite_or(READ_SRC(p * 3u + 0u) - pc.sub_c0, 0.0));
-        WRITE_DST(p * 3u + 1u,finite_or(READ_SRC(p * 3u + 1u) - pc.sub_c1, 0.0));
-        WRITE_DST(p * 3u + 2u,finite_or(READ_SRC(p * 3u + 2u) - pc.sub_c2, 0.0));
+        WRITE_PIXEL(0u,finite_or(READ_PIXEL(0u) - pc.sub_c0, 0.0));
+        WRITE_PIXEL(1u,finite_or(READ_PIXEL(1u) - pc.sub_c1, 0.0));
+        WRITE_PIXEL(2u,finite_or(READ_PIXEL(2u) - pc.sub_c2, 0.0));
         return;
     }
 
@@ -270,7 +278,7 @@ void main() {
         int layersOff = n * 3;          // curves = [axis n*3][layer curves n*9]
         bool positive = (pc.flags & FLAG_POSITIVE) != 0u;
         for (int ch = 0; ch < 3; ++ch) {
-            float x = finite_or(READ_SRC(p * 3u + uint(ch)), 0.0);
+            float x = finite_or(READ_PIXEL(uint(ch)), 0.0);
             if (positive) x = -x;
             // The axis is already negated by the host for positive film, so the
             // ascending-order requirement holds either way and this is one
@@ -302,9 +310,7 @@ void main() {
                     v = y0 + t * (y1 - y0);
                 }
 #ifdef DENSITY_STORAGE
-                // The existing src_gain push slot carries width only in MODE_LAYERS.
-                uint width=uint(pc.src_gain);
-                imageStore(image_layers,ivec3(p%width,p/width,L*3+ch),vec4(v));
+                imageStore(image_layers,ivec3(xy,L*3+ch),vec4(v));
 #else
                 WRITE_DST(p * 9u + uint(L * 3 + ch),v);
 #endif
@@ -351,9 +357,9 @@ void main() {
     if (pc.mode == MODE_EXPOSE) {
         // Explicit containment, as in filming.comp: an invalid source component
         // becomes black before any coordinate or index calculation.
-        float r   = finite_or(READ_SRC(p * 3u + 0u), 0.0) * pc.src_gain;
-        float g   = finite_or(READ_SRC(p * 3u + 1u), 0.0) * pc.src_gain;
-        float bch = finite_or(READ_SRC(p * 3u + 2u), 0.0) * pc.src_gain;
+        float r   = finite_or(READ_PIXEL(0u), 0.0) * pc.src_gain;
+        float g   = finite_or(READ_PIXEL(1u), 0.0) * pc.src_gain;
+        float bch = finite_or(READ_PIXEL(2u), 0.0) * pc.src_gain;
 
         float X = 0.7815775876144749 * r + 0.12427353211547089 * g + 0.05084064074531416 * bch;
         float Y = 0.28106991658512925 * r + 0.7111246050020191 * g + 0.0078043503519031375 * bch;
@@ -396,13 +402,13 @@ void main() {
         float v1 = acc1 * bmul * pc.exp_mult;
         float v2 = acc2 * bmul * pc.exp_mult;
         if ((pc.flags & FLAG_LOG10) != 0u) {
-            WRITE_DST(p * 3u + 0u,finite_or(log10f(max(v0, 0.0) + 1e-10), -10.0));
-            WRITE_DST(p * 3u + 1u,finite_or(log10f(max(v1, 0.0) + 1e-10), -10.0));
-            WRITE_DST(p * 3u + 2u,finite_or(log10f(max(v2, 0.0) + 1e-10), -10.0));
+            WRITE_PIXEL(0u,finite_or(log10f(max(v0, 0.0) + 1e-10), -10.0));
+            WRITE_PIXEL(1u,finite_or(log10f(max(v1, 0.0) + 1e-10), -10.0));
+            WRITE_PIXEL(2u,finite_or(log10f(max(v2, 0.0) + 1e-10), -10.0));
         } else {
-            WRITE_DST(p * 3u + 0u,finite_or(v0, 0.0));
-            WRITE_DST(p * 3u + 1u,finite_or(v1, 0.0));
-            WRITE_DST(p * 3u + 2u,finite_or(v2, 0.0));
+            WRITE_PIXEL(0u,finite_or(v0, 0.0));
+            WRITE_PIXEL(1u,finite_or(v1, 0.0));
+            WRITE_PIXEL(2u,finite_or(v2, 0.0));
         }
         return;
     }
@@ -412,15 +418,15 @@ void main() {
     // correction is diffused (dir_couplers.diffusion_size_um > 0), which is a
     // spatial pass with its own kernel, and a fused pointwise tail here would be
     // dead code that could silently disagree with it.
-    float e0 = finite_or(READ_SRC(p * 3u + 0u), 0.0);
-    float e1 = finite_or(READ_SRC(p * 3u + 1u), 0.0);
-    float e2 = finite_or(READ_SRC(p * 3u + 2u), 0.0);
+    float e0 = finite_or(READ_PIXEL(0u), 0.0);
+    float e1 = finite_or(READ_PIXEL(1u), 0.0);
+    float e2 = finite_or(READ_PIXEL(2u), 0.0);
     if ((pc.flags & FLAG_LOG10) != 0u) {
         e0 = log10f(max(e0, 0.0) + 1e-10);
         e1 = log10f(max(e1, 0.0) + 1e-10);
         e2 = log10f(max(e2, 0.0) + 1e-10);
     }
-    WRITE_DST(p * 3u + 0u,finite_or(interp_curve(e0, 0), 1e4));
-    WRITE_DST(p * 3u + 1u,finite_or(interp_curve(e1, 1), 1e4));
-    WRITE_DST(p * 3u + 2u,finite_or(interp_curve(e2, 2), 1e4));
+    WRITE_PIXEL(0u,finite_or(interp_curve(e0, 0), 1e4));
+    WRITE_PIXEL(1u,finite_or(interp_curve(e1, 1), 1e4));
+    WRITE_PIXEL(2u,finite_or(interp_curve(e2, 2), 1e4));
 }

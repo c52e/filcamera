@@ -2277,7 +2277,7 @@ bool run_filming_stage(const FilmingStageRun& r, FilmingStageDiagnostics* diagno
                 c.densityStorage=std::make_unique<DensityStorage>(c.shared,r.width,r.height,mode);
             }
             FilmingStagePush push{};push.npix=r.npix;push.groups_x=grid.groups_x;push.total_groups=grid.total_groups;
-            push.mode=r.mode;push.flags=r.flags;push.n=r.n;push.L=r.L;push.src_gain=float(r.width);
+            push.mode=r.mode;push.flags=r.flags;push.n=r.n;push.L=r.L;
             auto& source=c.frame.plane[c.frame.front];const auto start=std::chrono::steady_clock::now();
             c.densityStorage->layers({c.shared,source.surface,source.cap},r.curve_axis,r.curve_count,&push,sizeof(push));
             d.gpu_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
@@ -3795,7 +3795,9 @@ bool halation_scatter_locked(Ctx& c, const HalationScatterRequest& r, double* ou
     if (!c.ensureBuf(k.frame, kHalFrameFloatCount * sizeof(float))) { d.reason = "allocation-failed"; return false; }
     for(size_t i=0;i<k.work.size();++i) {
         if(resident && (i==kHalSrc || (i==kHalX && !(scatterActive && bounceActive)))) continue;
-        if(!c.ensureImage(k.work[i],W,H)) {d.reason="allocation-failed";return false;}
+        // The transpose scratch is addressed in its physical image coordinates.
+        const bool transposed=i==kHalXT;
+        if(!c.ensureImage(k.work[i],transposed?H:W,transposed?W:H)) {d.reason="allocation-failed";return false;}
     }
 
     // Per-channel sigma in pixels of one blur, as apply_halation_um derives it

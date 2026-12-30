@@ -16,16 +16,16 @@ void main() {
         if(i>=p.ow*p.h*3) return;
         uint c=i%3,x=(i/3)%p.ow,y=i/(p.ow*3);int sx=int(params[mx+x]);
         precise float sum=0,correction=0;
-        for(int k=-p.rx;k<=p.rx;++k) {uint index=(y*p.w+uint(mirrorIndex(sx+k,int(p.w))))*3+c;add(sum,correction,FC_READ(src, index)*params[kx+uint(k+p.rx)]);}
-        FC_WRITE(horizontal, i, sum);
+        for(int k=-p.rx;k<=p.rx;++k) {ivec2 tap=ivec2(mirrorIndex(sx+k,int(p.w)),y);add(sum,correction,FC_READ_XY(src, tap, c)*params[kx+uint(k+p.rx)]);}
+        FC_WRITE_XY(horizontal, uvec2(x,y), c, sum);
     } else {
         if(i>=p.oh) return;
         int sy=int(params[my+i]);precise float total=0,tc=0;
         for(uint x=0;x<p.ow;++x) {
             precise vec3 value=vec3(0),correction=vec3(0);
             for(int k=-p.ry;k<=p.ry;++k) {
-                uint index=(uint(mirrorIndex(sy+k,int(p.h)))*p.ow+x)*3;
-                for(uint c=0;c<3;++c) add(value[c],correction[c],FC_READ(horizontal, index+c)*params[ky+uint(k+p.ry)]);
+                ivec2 tap=ivec2(x,mirrorIndex(sy+k,int(p.h)));
+                for(uint c=0;c<3;++c) add(value[c],correction[c],FC_READ_XY(horizontal, tap, c)*params[ky+uint(k+p.ry)]);
             }
             precise float luminance=0.288*value.r+0.7119*value.g+0.0001*value.b;
             add(total,tc,luminance*params[weights+i*p.ow+x]);

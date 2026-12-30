@@ -35,7 +35,7 @@ float shade(uint channel,uint x,uint y) {
     return value;
 }
 void writeOutput(vec3 sum,uint x,uint y) {
-    uint index=y*p[2]+x;
+    uvec2 outputXY=uvec2(x,y);
         FC_PRECISE vec3 rec;
         for(uint channel=0;channel<3;channel++) {
             rec[channel]=f(29+channel*3)*sum.x+f(30+channel*3)*sum.y+f(31+channel*3)*sum.z;
@@ -46,14 +46,14 @@ void writeOutput(vec3 sum,uint x,uint y) {
             converted.x=.8135929278602886*rec.x+.05952871161117486*rec.y+.12705749581445122*rec.z;
             converted.y=.04234095353045031*rec.x+.9233873261332325*rec.y+.03423093930423864*rec.z;
             converted.z=-.003466230634951545*rec.x+.016734144578857215*rec.y+.9870063956795253*rec.z;
-            if(p[39]==90) index=x*p[3]+(p[3]-1-y);
-            else if(p[39]==180) index=(p[3]-1-y)*p[2]+p[2]-1-x;
-            else if(p[39]==270) index=(p[2]-1-x)*p[3]+y;
+            if(p[39]==90) outputXY=uvec2(p[3]-1-y,x);
+            else if(p[39]==180) outputXY=uvec2(p[2]-1-x,p[3]-1-y);
+            else if(p[39]==270) outputXY=uvec2(y,p[2]-1-x);
         }
         for(uint channel=0;channel<3;channel++) {
             float value=converted[channel];
             if(isnan(value) || isinf(value)) atomicOr(p[15],1u);
-            FC_WRITE(outputRgb, index*3+channel, value);
+            FC_WRITE_XY(outputRgb, outputXY, channel, value);
         }
 }
 #include "highlights.glsl"
@@ -63,7 +63,7 @@ void main() {
     uint width=pc.pass<3 ? p[0] : p[2];
     uint height=pc.pass<4 ? p[1] : p[3];
     if(x>=width || y>=height) return;
-    uint index=y*width+x;int ix=int(x),iy=int(y);
+    uvec2 xy=uvec2(x,y);int ix=int(x),iy=int(y);
     if(pc.pass==5) {ix=int(p[p[12]+2*p[p[10]+x]]);iy=int(p[p[13]+2*p[p[11]+y]]);}
     if(pc.pass==0) {
         uint offset=(y+p[5])*p[6]+(x+p[4])*p[7];
@@ -97,21 +97,21 @@ void main() {
             uint hc=p[16+site(ix+1,iy)];r=hc==0 ? hh : vv;b=hc==3 ? hh : vv;
         }
         if(pc.pass==5) {writeOutput(vec3(r,gg,b),x,y);return;}
-        FC_WRITE(rgb, index*3, r);FC_WRITE(rgb, index*3+1, gg);FC_WRITE(rgb, index*3+2, b);
+        FC_WRITE_XY(rgb, xy, 0, r);FC_WRITE_XY(rgb, xy, 1, gg);FC_WRITE_XY(rgb, xy, 2, b);
     } else if(pc.pass==3) {
         FC_PRECISE vec3 sum=vec3(0);
         for(uint j=p[p[10]+x];j<p[p[10]+x+1];j++) {
-            uint a=p[12]+j*2,base=(y*p[0]+p[a])*3;
+            uint a=p[12]+j*2;
             FC_PRECISE float weight=f(a+1);
-            sum+=vec3(FC_READ(rgb, base),FC_READ(rgb, base+1),FC_READ(rgb, base+2))*weight;
+            sum+=FC_READ_RGB(rgb, uvec2(p[a],y))*weight;
         }
-        FC_WRITE(horizontal, index*3, sum.x);FC_WRITE(horizontal, index*3+1, sum.y);FC_WRITE(horizontal, index*3+2, sum.z);
+        FC_WRITE_XY(horizontal, xy, 0, sum.x);FC_WRITE_XY(horizontal, xy, 1, sum.y);FC_WRITE_XY(horizontal, xy, 2, sum.z);
     } else {
         FC_PRECISE vec3 sum=vec3(0);
         for(uint j=p[p[11]+y];j<p[p[11]+y+1];j++) {
-            uint a=p[13]+j*2,base=(p[a]*p[2]+x)*3;
+            uint a=p[13]+j*2;
             FC_PRECISE float weight=f(a+1);
-            sum+=vec3(FC_READ(horizontal, base),FC_READ(horizontal, base+1),FC_READ(horizontal, base+2))*weight;
+            sum+=FC_READ_RGB(horizontal, uvec2(x,p[a]))*weight;
         }
         writeOutput(sum,x,y);
     }

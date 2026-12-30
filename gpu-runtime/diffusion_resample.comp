@@ -20,7 +20,7 @@ void main() {
         if(i>=lw*lh)return;
         uint x=(i%lw)*p.factor,y=(i/lw)*p.factor;float v=0.0;
         for(uint dy=0u;dy<p.factor;++dy)for(uint dx=0u;dx<p.factor;++dx)
-            v+=finiteValue(FC_READ(src, ((y+dy)*p.w+x+dx)*3u+p.ch));
+            v+=finiteValue(FC_READ_XY(src, uvec2(x+dx,y+dy), p.ch));
         dst[p.offset+i]=v/float(p.factor*p.factor);return;
     }
     if(i>=p.w*p.h)return;
@@ -33,7 +33,7 @@ void main() {
         float k=core[(dy+4)*9+dx+4];
         if(k==0.0)continue;
         ivec2 s=ivec2(reflectIndex(xy.x+dx,int(p.w)),reflectIndex(xy.y+dy,int(p.h)));
-        v+=k*finiteValue(FC_READ(raw, (uint(s.y)*p.w+uint(s.x))*3u+p.ch));
+        v+=k*finiteValue(FC_READ_XY(raw, s, p.ch));
     }
-    FC_WRITE(src, i*3u+p.ch, v);
+    FC_WRITE_XY(src, xy, p.ch, v);
 }

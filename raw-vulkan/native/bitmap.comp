@@ -13,7 +13,8 @@ float linearize(float x) {
 void main() {
     uint i=gl_GlobalInvocationID.x+gl_GlobalInvocationID.y*gl_NumWorkGroups.x*64u;
     if(i>=p.width*p.height) return;
-    uint at=(i/p.width)*p.stride+(i%p.width)*(p.halfFloat!=0u?2u:1u);
+    uvec2 xy=uvec2(i%p.width,i/p.width);
+    uint at=xy.y*p.stride+xy.x*(p.halfFloat!=0u?2u:1u);
     vec3 encoded;
     if(p.halfFloat!=0u) encoded=vec3(unpackHalf2x16(source[at]),unpackHalf2x16(source[at+1u]).x);
     else {uint rgba=source[at];encoded=vec3(rgba&255u,(rgba>>8)&255u,(rgba>>16)&255u)/255.0;}
@@ -22,5 +23,5 @@ void main() {
     float r=p.row0.x*rgb.r+p.row0.y*rgb.g+p.row0.z*rgb.b;
     float g=p.row1.x*rgb.r+p.row1.y*rgb.g+p.row1.z*rgb.b;
     float b=p.row2.x*rgb.r+p.row2.y*rgb.g+p.row2.z*rgb.b;
-    FC_WRITE(target, i*3u, clamp(r,0.0,1.0));FC_WRITE(target, i*3u+1u, clamp(g,0.0,1.0));FC_WRITE(target, i*3u+2u, clamp(b,0.0,1.0));
+    FC_WRITE_XY(target, xy, 0, clamp(r,0.0,1.0));FC_WRITE_XY(target, xy, 1, clamp(g,0.0,1.0));FC_WRITE_XY(target, xy, 2, clamp(b,0.0,1.0));
 }

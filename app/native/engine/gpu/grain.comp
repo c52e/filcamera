@@ -61,10 +61,10 @@ layout(std430, binding = 0) readonly  buffer InBuf  { float density[]; };
 // the final blur: those are frame-level parameters, not per-pixel work.
 #ifdef DENSITY_STORAGE
 layout(r32f,binding=1) writeonly uniform image2DArray grain_out;
-#define WRITE_GRAIN(i,v) FC_WRITE(grain_out,i,v)
+#define WRITE_GRAIN(c,v) FC_WRITE_XY(grain_out, ivec2(x,y), c, v)
 #else
 layout(std430,binding=1) writeonly buffer OutBuf {float host_out[];};
-#define WRITE_GRAIN(i,v) host_out[i]=v
+#define WRITE_GRAIN(c,v) host_out[local_p * 3u + (c)]=v
 #endif
 // Per-cell constants, CELL_STRIDE floats each:
 //   0 dmin, 1 dmax, 2 n_ppp, 3 uniformity, 4 od_particle, 5 channel,
@@ -117,7 +117,7 @@ int reflect_idx(int i, int n) {
 // One particle draw for one cell at one pixel. `count` is false for the blur's
 // neighbour evaluations so the out-of-branch tally stays a count of PIXELS, not
 // of kernel taps.
-float sample_cell(uint k, uint gp, uint b, bool count, inout uint outside) {
+float sample_cell(uint k, uint gp, ivec2 xy, uint b, bool count, inout uint outside) {
     float dmin = cell[b + 0u];
     float dmax = cell[b + 1u];
     float n_ppp = cell[b + 2u];
@@ -129,7 +129,7 @@ float sample_cell(uint k, uint gp, uint b, bool count, inout uint outside) {
     // keeps p strictly inside (0,1), so the CPU's p<=0 and p>=1 early-outs are
     // unreachable and need no branch here.
 #ifdef DENSITY_STORAGE
-    float d=texelFetch(density_image,ivec3(gp%pc.width,gp/pc.width,k),0).r+dmin;
+    float d=texelFetch(density_image,ivec3(xy,k),0).r+dmin;
 #else
     float d = float(density[gp * pc.ncells + k]) + dmin;
 #endif
@@ -185,7 +185,7 @@ void main() {
 
         float g;
         if (r <= 0) {
-            g = sample_cell(k, p, b, true, outside);
+            g = sample_cell(k, p, ivec2(x,y), b, true, outside);
         } else {
             // Separable Gaussian as the outer product of the 1D kernel with
             // itself, with the two reflects taken independently -- which is
@@ -204,7 +204,7 @@ void main() {
                     // stays a count of PIXELS rather than of kernel taps.
                     bool centre = (dx == 0 && dy == 0);
                     row += cell[b + 8u + uint(dx + r)] *
-                           sample_cell(k, gq, b, centre, outside);
+                           sample_cell(k, gq, ivec2(xx,yy), b, centre, outside);
                 }
                 total += cell[b + 8u + uint(dy + r)] * row;
             }
@@ -213,9 +213,9 @@ void main() {
         acc[ch] += g;
     }
 
-    WRITE_GRAIN(local_p * 3u + 0u,acc[0]-pc.subtract_r);
-    WRITE_GRAIN(local_p * 3u + 1u,acc[1]-pc.subtract_g);
-    WRITE_GRAIN(local_p * 3u + 2u,acc[2]-pc.subtract_b);
+    WRITE_GRAIN(0u,acc[0]-pc.subtract_r);
+    WRITE_GRAIN(1u,acc[1]-pc.subtract_g);
+    WRITE_GRAIN(2u,acc[2]-pc.subtract_b);
     // One atomic per pixel at most, and only when something fell outside.
     if (outside > 0u) atomicAdd(counters.out_of_branch, outside);
 }
