@@ -3490,7 +3490,7 @@ constexpr uint32_t kHalOpClear = 0u;
 constexpr uint32_t kHalOpScatterResolve = 4u;
 constexpr uint32_t kHalOpBounceResolveRaw = 10u;
 constexpr uint32_t kHalOpLineInPlace = 12u;      // IIR channels, one thread per column, in place on buf1
-constexpr uint32_t kHalOpLineYAccumulate = 13u;  // IIR channels, buf1 += w * blur(in0), buf3 scratch
+constexpr uint32_t kHalOpLineYAccumulate = 13u;  // IIR channels, buf1 += w * blur(buf3)
 constexpr uint32_t kHalOpFirX = 14u;             // FIR channels, per pixel
 constexpr uint32_t kHalOpFirYAccumulate = 16u;
 constexpr uint32_t kHalOpTranspose = 17u;        // tiled, component = channel mask
@@ -3622,11 +3622,13 @@ void write_halation_sets(Ctx& c,Ctx::HalationKernel& k,bool resident,bool both) 
     const auto B=both?dest:S;
     const auto SUM=k.work[kHalSum].surface->view,XT=k.work[kHalXT].surface->view;
     const VkImageView L=k.reduced.surface ? k.reduced.surface->view : X;
+    // Y accumulation consumes the horizontal result (X or B) in place via
+    // binding 3. The FIR pass reads the same image via binding 0.
     const VkImageView roles[kHalSetCount][4] = {
-        {S, X, S, S},     {S, XT, S, S},    {XT, X, XT, XT}, {X, SUM, X, XT},
+        {S, X, S, S},     {S, XT, S, S},    {XT, X, XT, XT}, {X, SUM, X, X},
         {S, SUM, S, S},   {S, SUM, S, X},   {X, B, X, X},    {X, XT, X, X},
-        {XT, B, XT, XT},  {B, SUM, B, XT},  {X, SUM, X, B},
-        {S,L,S,S}, {X,L,X,X}, {L,XT,L,L}, {X,L,X,XT}, {B,L,B,XT},
+        {XT, B, XT, XT},  {B, SUM, B, B},  {X, SUM, X, B},
+        {S,L,S,S}, {X,L,X,X}, {L,XT,L,L}, {X,L,X,X}, {B,L,B,B},
         {L,SUM,L,L},
     };
     std::array<VkDescriptorImageInfo, kHalSetCount * 5> infos{};
@@ -3975,10 +3977,19 @@ bool halation_scatter_locked(Ctx& c, const HalationScatterRequest& r, double* ou
         stage_timing_note_gpu_submissions(1);
         return vkResetFences(c.device, 1, &k.fence) == VK_SUCCESS;
     };
+    // Long chains of full-frame blurs can trigger device loss on Adreno.
+    // Start the next batch lazily to avoid an empty final submission.
+    constexpr uint32_t kDispatchesPerBatch = 6;
+    bool batchFailed = false;
     // `width`/`height` are the dims of the image the op walks: the frame, or
     // the transposed frame for the IIR column pass of an X blur.
     auto dispatch = [&](uint32_t set, uint32_t op, uint32_t sigmaMode, uint32_t component,
                         uint32_t width, uint32_t height) {
+        if (batchFailed) return;
+        if (dispatches && dispatches % kDispatchesPerBatch == 0 && (!submit_wait() || !begin())) {
+            batchFailed = true;
+            return;
+        }
         push.operation = op;
         push.sigmaMode = sigmaMode;
         push.component = component;
@@ -4061,7 +4072,6 @@ bool halation_scatter_locked(Ctx& c, const HalationScatterRequest& r, double* ou
         d.upload_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     }
 
-    // The whole pass, one submission.
     const auto gpuStart = std::chrono::steady_clock::now();
     if(!begin()) {d.reason="dispatch-failed";return false;}
     if (scatterActive) {
@@ -4079,7 +4089,7 @@ bool halation_scatter_locked(Ctx& c, const HalationScatterRequest& r, double* ou
         for (uint32_t b = 0; b < static_cast<uint32_t>(bounces); ++b) blur(kHalSigmaBounce, b, scatterActive);
         dispatch(scatterActive ? 10u : 5u, kHalOpBounceResolveRaw, 0, 0, W, H);
     }
-    if (!submit_wait()) { d.reason = "dispatch-failed"; return false; }
+    if (batchFailed || !submit_wait()) { d.reason = "dispatch-failed"; return false; }
     d.gpu_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - gpuStart).count();
 
     if(resident) {

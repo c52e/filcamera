@@ -53,7 +53,7 @@ const uint kOpScatterResolve = 4u;
 const uint kOpBounceResolveRaw = 10u;
 // IIR-class channels (sigma >= 3), one thread per column. In place: both
 // sweeps over buf1 (the transposed X pass). Accumulate: buf1 += weight *
-// blur(in0), with buf3 as the forward-sweep scratch (the Y pass).
+// blur(buf3), reusing the X result for the forward sweep (the Y pass).
 const uint kOpLineInPlace = 12u;
 const uint kOpLineYAccumulate = 13u;
 // FIR-class channels (sigma < 3): one thread per pixel, coalesced.
@@ -318,28 +318,28 @@ void iirColumnInPlace(uint line, uint n, uint slot, uint c) {
   }
 }
 
-// Same recursion from in0, accumulated into buf1 with `weight`; buf3 holds
-// the forward sweep.
+// Each invocation owns a column of the X result in buf3. Overwrite each
+// sample after reading it, then accumulate the reverse sweep into buf1.
 void iirColumnAccumulate(uint line, uint n, uint slot, uint c, float weight) {
   const Coeff B = loadCoeff(slot, c, kBlurFieldB), p1 = loadCoeff(slot, c, kBlurFieldP1),
               p2 = loadCoeff(slot, c, kBlurFieldP2), p3 = loadCoeff(slot, c, kBlurFieldP3);
-  DF w1 = DF(imageLoad(in0, columnCoord(line, 0u, c)).x, 0.0);
+  DF w1 = DF(imageLoad(buf3, columnCoord(line, 0u, c)).x, 0.0);
   DF w2 = w1;
   DF w3 = w1;
   for (uint j = 0u; j < n; ++j) {
     const ivec3 idx = columnCoord(line, j, c);
-    const DF v = iirStep(B, p1, p2, p3, imageLoad(in0, idx).x, w1, w2, w3);
-    imageStore(buf3, idx.yxz, vec4(v.hi));
+    const DF v = iirStep(B, p1, p2, p3, imageLoad(buf3, idx).x, w1, w2, w3);
+    imageStore(buf3, idx, vec4(v.hi));
     w3 = w2;
     w2 = w1;
     w1 = v;
   }
-  DF y1 = DF(imageLoad(buf3, columnCoord(line, n - 1u, c).yxz).x, 0.0);
+  DF y1 = DF(imageLoad(buf3, columnCoord(line, n - 1u, c)).x, 0.0);
   DF y2 = y1;
   DF y3 = y1;
   for (int jj = int(n) - 1; jj >= 0; --jj) {
     const ivec3 idx = columnCoord(line, uint(jj), c);
-    const DF y = iirStep(B, p1, p2, p3, imageLoad(buf3, idx.yxz).x, y1, y2, y3);
+    const DF y = iirStep(B, p1, p2, p3, imageLoad(buf3, idx).x, y1, y2, y3);
     imageStore(buf1, idx, vec4((params.clearAccumulator!=0u ? 0.0 : imageLoad(buf1, idx).x) + weight * y.hi));
     y3 = y2;
     y2 = y1;
