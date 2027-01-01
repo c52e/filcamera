@@ -11,7 +11,8 @@ object Strings {
     }
 
     fun get(id: Int, vararg args: Any?): String {
-        val resources = checkNotNull(context) { "Strings must be initialized by Application" }.resources
+        val resources =
+            checkNotNull(context) { "Strings must be initialized by Application" }.resources
         return if (args.isEmpty()) resources.getString(id) else resources.getString(id, *args)
     }
 }
