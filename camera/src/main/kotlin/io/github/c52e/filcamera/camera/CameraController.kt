@@ -172,9 +172,7 @@ class CameraController(
     private var sessionAttempt = 0L
     private var rejectPreviewAbovePixelsForTest = Long.MAX_VALUE
     @Volatile private var injectedPreviewFailures = 0
-    private var pending = false
-    private var shooting = false
-    private var processing = false
+    private val shot = CaptureLifecycle()
     private var recipe = FilmRecipe()
     private var rotation = 0
     private var wb = WhiteBalance()
@@ -220,7 +218,6 @@ class CameraController(
     )
 
     private var focusRevision = 0L
-    private var shotRevision = 0L
     private var tapId = 0L
     private var tapAuto = false
     private var tapPhase = FocusPhase.IDLE
@@ -307,7 +304,7 @@ class CameraController(
                         if (revision == focusRevision && tapPhase == FocusPhase.SCANNING) {
                             tapPhase = FocusPhase.TIMEOUT
                             reportFocus(latestResult)
-                            if (!pending) armRestore()
+                            if (!shot.cameraPending) armRestore()
                         }
                     }
                     .also { handler.postDelayed(it, 2000) }
@@ -406,7 +403,7 @@ class CameraController(
         tapRestore?.let(handler::removeCallbacks)
         val revision = focusRevision
         tapRestore =
-            Runnable { if (revision == focusRevision && !pending) restoreFocus() }
+            Runnable { if (revision == focusRevision && !shot.cameraPending) restoreFocus() }
                 .also { handler.postDelayed(it, 3000) }
     }
 
@@ -415,7 +412,7 @@ class CameraController(
         tapRegion = null
         probeRegion = null
         try {
-            if (session != null && !processing)
+            if (session != null && !shot.processing)
                 session?.capture(
                     previewRequest()
                         .apply {
@@ -438,13 +435,12 @@ class CameraController(
     }
 
     fun cancelTapFocus() {
-        handler.post { if (!pending) restoreFocus() }
+        handler.post { if (!shot.cameraPending) restoreFocus() }
     }
 
     fun tapFocus(x: Float, y: Float, id: Long, expectedCamera: Long, windowScale: Float = 1f) {
         handler.post {
-            if (session == null || pending || processing || expectedCamera != requestTag)
-                return@post
+            if (session == null || shot.busy || expectedCamera != requestTag) return@post
             if (!x.isFinite() || !y.isFinite() || x !in 0f..1f || y !in 0f..1f) return@post
             try {
                 restoreFocus()
@@ -629,12 +625,9 @@ class CameraController(
     private val pairer =
         TimestampPairer<ReaderOwner.Lease, StillMetadata>(2, { it.close() }) { lease, metadata ->
             val cc = chars
-            if (!pending || cc == null) lease.close()
+            if (cc == null || !shot.beginProcessing()) lease.close()
             else {
-                pending = false
-                captureTimeout?.let(handler::removeCallbacks)
-                focusTimeout?.let(handler::removeCallbacks)
-                processing = true
+                cancelShotTimeouts()
                 // The still and its metadata are owned now; preview no longer helps this shot.
                 runCatching { session?.stopRepeating() }
                     .onFailure {
@@ -661,7 +654,7 @@ class CameraController(
                     captured(frame)
                 } catch (e: Exception) {
                     frame.close()
-                    processing = false
+                    shot.finishProcessing()
                     restoreFocus()
                     emit(tr(Texts.string.could_not_start_processing_value, e.message))
                 }
@@ -677,11 +670,11 @@ class CameraController(
         state(
             CameraState(
                 session != null && latestResult != null,
-                pending || processing,
+                shot.busy,
                 message,
                 info,
                 requestTag = requestTag,
-                processing = processing,
+                processing = shot.processing,
             )
         )
 
@@ -871,7 +864,7 @@ class CameraController(
             {
                 try {
                     val lease = next.acquire() ?: return@setOnImageAvailableListener
-                    if (next !== owner || !pending || !shooting) lease.close()
+                    if (next !== owner || !shot.capturing) lease.close()
                     else pairer.image(lease.image.timestamp, lease)
                 } catch (e: Exception) {
                     abortCapture(tr(Texts.string.could_not_read_photo_value, e.message), e)
@@ -1193,11 +1186,11 @@ class CameraController(
                     )
                     focusControl(this, CaptureRequest.TONEMAP_CURVE, curve)
                 }
-            setTag(PreviewTag(wb, focusRevision, shotRevision, wbRevision))
+            setTag(PreviewTag(wb, focusRevision, shot.revision, wbRevision))
         }
 
     private fun repeat() {
-        if (processing) return
+        if (shot.processing) return
         try {
             session?.setRepeatingRequest(previewRequest().build(), previewCallback, handler)
         } catch (e: IllegalArgumentException) {
@@ -1320,7 +1313,7 @@ class CameraController(
                                 FocusPhase.FOCUSED
                             else FocusPhase.FAILED
                         tapTimeout?.let(handler::removeCallbacks)
-                        if (!pending) armRestore()
+                        if (!shot.cameraPending) armRestore()
                     }
                     reportFocus(result)
                 }
@@ -1378,9 +1371,8 @@ class CameraController(
                 }
                 if (
                     s !== session ||
-                        !pending ||
-                        shooting ||
-                        tag?.shot != shotRevision ||
+                        !shot.focusing ||
+                        tag?.shot != shot.revision ||
                         tag.focus != focusRevision
                 )
                     return
@@ -1402,7 +1394,7 @@ class CameraController(
 
     fun setWhiteBalance(manual: Boolean, kelvin: Int? = null) {
         handler.post {
-            if (pending || processing) {
+            if (shot.busy) {
                 reportWb(tr(Texts.string.adjust_white_balance_after_the_capture_finishes))
                 return@post
             }
@@ -1459,7 +1451,7 @@ class CameraController(
     fun setExposureCompensation(value: Int) {
         handler.post {
             val c = info ?: return@post
-            if (pending) return@post
+            if (shot.cameraPending) return@post
             ev = value.coerceIn(c.evMin, c.evMax)
             try {
                 if (session != null) repeat()
@@ -1472,16 +1464,13 @@ class CameraController(
     fun capture(film: FilmRecipe, displayDegrees: Int) {
         handler.post {
             val activeSession = session ?: return@post
-            if (pending || processing || wbPending) return@post
+            val i = info ?: return@post
+            if (!shot.beginFocus(whiteBalancePending = wbPending)) return@post
             recipe = film
             shotWb = wb
-            val i = info ?: return@post
             rotation =
                 (i.sensorRotation + (if (i.front) displayDegrees else -displayDegrees) + 360) % 360
             pairer.clear()
-            pending = true
-            shooting = false
-            shotRevision++
             tapRestore?.let(handler::removeCallbacks)
             emit(tr(Texts.string.focusing_and_metering))
             try {
@@ -1506,9 +1495,7 @@ class CameraController(
                     }
                 activeSession.capture(trigger.build(), previewCallback, handler)
                 repeat()
-                focusTimeout =
-                    Runnable { if (pending && !shooting) takeStill() }
-                        .also { handler.postDelayed(it, 1800) }
+                focusTimeout = Runnable { takeStill() }.also { handler.postDelayed(it, 1800) }
             } catch (e: Exception) {
                 abortCapture(tr(Texts.string.shutter_failed_value, e.message), e)
             }
@@ -1516,12 +1503,11 @@ class CameraController(
     }
 
     private fun takeStill() {
-        if (!pending || shooting) return
-        shooting = true
+        if (!shot.beginStill()) return
         focusTimeout?.let(handler::removeCallbacks)
         try {
             val cameraInfo = requireNotNull(info)
-            val revision = shotRevision
+            val revision = shot.revision
             val request =
                 captureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
                     addTarget(requireNotNull(owner).reader.surface)
@@ -1540,7 +1526,8 @@ class CameraController(
                 }
             captureTimeout =
                 Runnable {
-                        if (pending) abortCapture(tr(Texts.string.capture_timed_out_please_retry))
+                        if (shot.acceptsStill(revision))
+                            abortCapture(tr(Texts.string.capture_timed_out_please_retry))
                     }
                     .also { handler.postDelayed(it, 10000) }
             val activeSession = checkNotNull(session)
@@ -1556,7 +1543,7 @@ class CameraController(
                         timestamp: Long,
                         frameNumber: Long,
                     ) {
-                        if (s !== session || !pending || revision != shotRevision) return
+                        if (s !== session || !shot.acceptsStill(revision)) return
                         val elapsed = SystemClock.elapsedRealtimeNanos()
                         val now = Instant.now()
                         // Only REALTIME sensor timestamps share the elapsedRealtime clock.
@@ -1574,7 +1561,7 @@ class CameraController(
                         request: CaptureRequest,
                         total: TotalCaptureResult,
                     ) {
-                        if (s !== session || !pending || revision != shotRevision) return
+                        if (s !== session || !shot.acceptsStill(revision)) return
                         val result =
                             sensorResult(total)
                                 ?: run {
@@ -1614,7 +1601,7 @@ class CameraController(
                         request: CaptureRequest,
                         failure: CaptureFailure,
                     ) {
-                        if (s === session && pending && revision == shotRevision)
+                        if (s === session && shot.acceptsStill(revision))
                             abortCapture(tr(Texts.string.capture_failed_value, failure.reason))
                     }
 
@@ -1624,7 +1611,7 @@ class CameraController(
                         target: Surface,
                         frameNumber: Long,
                     ) {
-                        if (s === session && pending && revision == shotRevision)
+                        if (s === session && shot.acceptsStill(revision))
                             abortCapture(tr(Texts.string.photo_buffer_was_lost))
                     }
                 },
@@ -1639,6 +1626,19 @@ class CameraController(
         restoreFocus()
     }
 
+    private fun cancelShotTimeouts() {
+        focusTimeout?.let(handler::removeCallbacks)
+        focusTimeout = null
+        captureTimeout?.let(handler::removeCallbacks)
+        captureTimeout = null
+    }
+
+    private fun cancelPendingShot() {
+        shot.cancelPending()
+        cancelShotTimeouts()
+        pairer.clear()
+    }
+
     private fun abortCapture(message: String, cause: Throwable? = null) {
         val diagnostic =
             LocalDiagnostics.failure(
@@ -1648,18 +1648,14 @@ class CameraController(
                 cause,
                 "attempt=$requestTag route=$route",
             )
-        pending = false
-        shooting = false
-        focusTimeout?.let(handler::removeCallbacks)
-        captureTimeout?.let(handler::removeCallbacks)
-        pairer.clear()
+        cancelPendingShot()
         unlock()
         emit(diagnostic)
     }
 
     fun processingFinished(message: String) {
         handler.post {
-            processing = false
+            shot.finishProcessing()
             restoreFocus()
             emit(message)
         }
@@ -1683,11 +1679,7 @@ class CameraController(
         regionMappings.clear()
         wbTimeout?.let(handler::removeCallbacks)
         wbRevision++
-        pending = false
-        shooting = false
-        focusTimeout?.let(handler::removeCallbacks)
-        captureTimeout?.let(handler::removeCallbacks)
-        pairer.clear()
+        cancelPendingShot()
         session?.close()
         session = null
         val old = device
@@ -1718,7 +1710,7 @@ class CameraController(
                 "attempt=$requestTag open=${route?.openId} lens=${route?.lensId} physical=${route?.physicalId ?: "-"} preview=${latestResult!=null}",
             )
         stopInternal()
-        state(CameraState(false, processing, diagnostic, info, failed, requestTag, processing))
+        state(CameraState(false, shot.busy, diagnostic, info, failed, requestTag, shot.processing))
     }
 
     private fun maybeQuit() {
