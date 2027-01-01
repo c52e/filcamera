@@ -19,7 +19,6 @@ import java.io.File
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
-import java.util.zip.ZipFile
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -49,27 +48,19 @@ class DiagnosticsWorkflowTest {
                 synchronous = true,
             )
         }
-        val archive = LocalDiagnostics.export(context)
-        ZipFile(archive).use { zip ->
-            val errors = zip.entries().asSequence().filter { it.name.startsWith("error-") }.toList()
-            assertEquals(5, errors.size)
-            val text =
-                zip.entries().asSequence().joinToString("\n") {
-                    zip.getInputStream(it).bufferedReader().readText()
-                }
-            assertFalse(text.contains("content://private"))
-            assertFalse(text.contains("/storage/emulated/0/DCIM"))
-            assertFalse(text.contains("C:\\private"))
-            assertTrue(text.contains("Caused by: java.lang.IllegalStateException"))
-            assertTrue(text.contains(BuildConfig.DIAGNOSTIC_BUILD))
-            assertFalse(
-                zip.getInputStream(zip.getEntry("session.txt"))
-                    .bufferedReader()
-                    .readText()
-                    .contains("index=0\n")
-            )
-            assertTrue(archive.length() < 2_000_000)
-        }
+        val report = LocalDiagnostics.export(context)
+        assertEquals("txt", report.extension)
+        val text = report.readText()
+        assertTrue(text.startsWith("=== summary.txt ===\n"))
+        assertEquals(5, text.lineSequence().count { it.startsWith("=== error-") })
+        assertTrue(text.contains("\n=== session.txt ===\n"))
+        assertFalse(text.contains("content://private"))
+        assertFalse(text.contains("/storage/emulated/0/DCIM"))
+        assertFalse(text.contains("C:\\private"))
+        assertTrue(text.contains("Caused by: java.lang.IllegalStateException"))
+        assertTrue(text.contains(BuildConfig.DIAGNOSTIC_BUILD))
+        assertFalse(text.contains("index=0\n"))
+        assertTrue(report.length() < 2_000_000)
     }
 
     @Test
@@ -142,13 +133,16 @@ class DiagnosticsWorkflowTest {
                 ui.onNodeWithText(tr(Texts.string.diagnostic_export)).performClick()
                 ui.waitUntil(15000) { sent.get() != null }
                 val share = sent.get()
-                assertEquals("application/zip", share.type)
+                assertEquals("text/plain", share.type)
                 assertTrue(share.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION != 0)
                 @Suppress("DEPRECATION")
                 val uri = share.getParcelableExtra<android.net.Uri>(Intent.EXTRA_STREAM)!!
                 assertEquals("content", uri.scheme)
+                assertTrue(uri.lastPathSegment!!.endsWith(".txt"))
                 assertTrue(
-                    context.contentResolver.openInputStream(uri)!!.use { it.readBytes() }.size > 100
+                    context.contentResolver.openInputStream(uri)!!.bufferedReader().use {
+                        it.readText().contains("CAM-012")
+                    }
                 )
                 assertEquals(uri, share.clipData!!.getItemAt(0).uri)
             } finally {

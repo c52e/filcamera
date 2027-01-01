@@ -8,8 +8,6 @@ import java.io.File
 import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
-import java.util.zip.ZipEntry
-import java.util.zip.ZipOutputStream
 
 /** Local, bounded breadcrumbs. No images, content URIs, account IDs or network uploads. */
 object LocalDiagnostics {
@@ -143,33 +141,36 @@ object LocalDiagnostics {
         val result =
             java.util.concurrent.FutureTask {
                 val out = File(context.cacheDir, "diagnostic-exports").apply { mkdirs() }
-                out.listFiles()
-                    ?.filter {
-                        it.name.endsWith(".zip") &&
-                            System.currentTimeMillis() - it.lastModified() > 7 * 86400000L
+                val exports =
+                    out.listFiles()
+                        .orEmpty()
+                        .filter { it.isFile && (it.extension == "txt" || it.extension == "zip") }
+                exports
+                    .filter {
+                        System.currentTimeMillis() - it.lastModified() > 7 * 86400000L
                     }
-                    ?.forEach { it.delete() }
-                out.listFiles()
-                    ?.filter { it.extension == "zip" }
-                    ?.sortedByDescending { it.lastModified() }
-                    ?.drop(9)
-                    ?.forEach { it.delete() }
+                    .forEach { it.delete() }
+                exports
+                    .filter { it.isFile }
+                    .sortedByDescending { it.lastModified() }
+                    .drop(9)
+                    .forEach { it.delete() }
                 val target =
-                    File(out, "FILCamera-diagnostics-${UUID.randomUUID().toString().take(8)}.zip")
-                ZipOutputStream(target.outputStream()).use { zip ->
-                    fun entry(name: String, text: String) {
-                        zip.putNextEntry(ZipEntry(name))
-                        zip.write(text.toByteArray(Charsets.UTF_8))
-                        zip.closeEntry()
+                    File(out, "FILCamera-diagnostics-${UUID.randomUUID().toString().take(8)}.txt")
+                target.bufferedWriter(Charsets.UTF_8).use { report ->
+                    fun section(name: String, text: String) {
+                        report.appendLine("=== $name ===")
+                        report.appendLine(text)
+                        report.appendLine()
                     }
-                    entry("summary.txt", summary())
+                    section("summary.txt", summary())
                     synchronized(fileLock) {
                         directory?.let { dir ->
                             (reports() +
                                     File(dir, "session.txt") +
                                     File(dir, "previous-session.txt"))
                                 .filter { it.isFile }
-                                .forEach { entry(it.name, it.readText()) }
+                                .forEach { section(it.name, it.readText()) }
                         }
                     }
                 }

@@ -2,8 +2,10 @@
 
 FILCamera requires no telemetry server. An error displays a stable code, failure stage,
 random event ID, app version and source fingerprint. Users can send a screenshot, or
-open **Settings → Problem diagnosis** to review/copy the report or share a ZIP through
-Android's share sheet. Nothing is uploaded automatically.
+open **Settings → Problem diagnosis** to review or copy the report. **Share diagnostic
+report** sends a single UTF-8 text file through Android's share sheet. **Save diagnostic
+report** saves the same format to a location such as Downloads in the system file picker.
+Nothing is uploaded automatically.
 
 ## What is retained
 
@@ -16,7 +18,7 @@ Android's share sheet. Nothing is uploaded automatically.
   synchronously before forwarding to Android's original crash handler. Android 11+
   process-exit reasons are recorded on the next launch. Native crash stacks and ANR
   traces are not captured by this implementation.
-- Up to ten exported ZIPs in cache, with exports older than seven days removed on the
+- Up to ten exported reports in cache, with exports older than seven days removed on the
   next export. Internal reports are under `noBackupFilesDir/diagnostics`; exports use
   a narrowly scoped FileProvider path and temporary URI read permission.
 
@@ -28,10 +30,11 @@ report before sharing it.
 
 ## Reading reports
 
-Match the screenshot's `#event` to an `error-*.txt` entry. `summary.txt` contains the
-latest error, or session history when no error exists. `session.txt` includes activity
-after a failure (such as fallback and retry); the error file preserves the failure
-time snapshot. `previous-session.txt` helps diagnose unexpected process exits.
+Each section in the exported text starts with a heading such as `=== summary.txt ===`.
+Match the screenshot's `#event` to an `error-*.txt` heading for the failure-time
+snapshot. The `summary.txt` section contains the latest error, or session history when
+no error exists. The `session.txt` section includes activity after a failure, such as
+fallback and retry. The `previous-session.txt` section helps diagnose unexpected process exits.
 
 The source fingerprint in `BuildConfig.DIAGNOSTIC_BUILD` hashes Kotlin sources,
 Android XML and Gradle scripts in stable path order. It distinguishes local source
@@ -70,7 +73,7 @@ text carries screenshot metadata. Keep existing codes stable when translating UI
 
 `DiagnosticsWorkflowTest` checks bounded retention, redaction, exception causes, build
 identity, a real Camera2 query of a deliberately nonexistent ID, visible error details,
-clipboard output and the ZIP/FileProvider share intent. The share chooser is intercepted
+clipboard output and the plain-text FileProvider share intent. The share chooser is intercepted
 by the test; it does not send a report to another app or person. It also checks that
 the normal camera is usable after diagnosis. Tests use the debug application ID and do
 not delete existing media.

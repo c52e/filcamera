@@ -1,9 +1,12 @@
 package io.github.c52e.filcamera
 
+import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -18,6 +21,8 @@ import androidx.core.content.FileProvider
 import io.github.c52e.filcamera.camera.LocalDiagnostics
 import io.github.c52e.filcamera.strings.R as Texts
 import io.github.c52e.filcamera.strings.tr
+import java.io.File
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -34,6 +39,42 @@ internal fun DiagnosticsPanel() {
     val report = reports.getOrElse(selected) { reports.first() }
     var busy by remember { mutableStateOf(false) }
     var feedback by remember { mutableStateOf("") }
+
+    fun exportDiagnostics(deliver: suspend (File) -> Unit) {
+        busy = true
+        feedback = ""
+        scope.launch {
+            try {
+                val file =
+                    withContext(Dispatchers.IO) {
+                        LocalDiagnostics.export(context.applicationContext)
+                    }
+                deliver(file)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                feedback = tr(Texts.string.diagnostic_export_failed)
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    val saveReport =
+        rememberLauncherForActivityResult(
+            ActivityResultContracts.CreateDocument("text/plain")
+        ) { uri ->
+            if (uri != null) {
+                exportDiagnostics { file ->
+                    withContext(Dispatchers.IO) {
+                        checkNotNull(context.contentResolver.openOutputStream(uri)).use { output ->
+                            file.inputStream().use { input -> input.copyTo(output) }
+                        }
+                    }
+                }
+            }
+        }
+
     Text(tr(Texts.string.diagnostic_details), fontSize = 24.sp)
     Text(tr(Texts.string.diagnostic_privacy), color = Muted, fontSize = 13.sp)
     Spacer(Modifier.height(8.dp))
@@ -55,40 +96,43 @@ internal fun DiagnosticsPanel() {
     TextButton(
         enabled = !busy,
         onClick = {
-            busy = true
-            feedback = ""
-            scope.launch {
-                try {
-                    val file =
-                        withContext(Dispatchers.IO) {
-                            LocalDiagnostics.export(context.applicationContext)
-                        }
-                    val uri =
-                        FileProvider.getUriForFile(context, context.packageName + ".photos", file)
-                    context.startActivity(
-                        Intent.createChooser(
-                            Intent(Intent.ACTION_SEND).apply {
-                                type = "application/zip"
-                                putExtra(Intent.EXTRA_STREAM, uri)
-                                clipData = ClipData.newRawUri("FILCamera diagnostics", uri)
-                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                            },
-                            tr(Texts.string.diagnostic_export),
-                        )
+            exportDiagnostics { file ->
+                val uri =
+                    FileProvider.getUriForFile(context, context.packageName + ".photos", file)
+                context.startActivity(
+                    Intent.createChooser(
+                        Intent(Intent.ACTION_SEND).apply {
+                            type = "text/plain"
+                            putExtra(Intent.EXTRA_STREAM, uri)
+                            clipData = ClipData.newRawUri("FILCamera diagnostics", uri)
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        },
+                        tr(Texts.string.diagnostic_export),
                     )
-                } catch (e: kotlinx.coroutines.CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    feedback = tr(Texts.string.diagnostic_export_failed)
-                } finally {
-                    busy = false
-                }
+                )
             }
         },
     ) {
-        Text(tr(if (busy) Texts.string.diagnostic_exporting else Texts.string.diagnostic_export))
+        Text(tr(Texts.string.diagnostic_export))
     }
-    if (feedback.isNotBlank()) Text(feedback, color = Accent)
+    TextButton(
+        enabled = !busy,
+        onClick = {
+            feedback = ""
+            try {
+                saveReport.launch("FILCamera-diagnostics.txt")
+            } catch (e: ActivityNotFoundException) {
+                feedback = tr(Texts.string.diagnostic_export_failed)
+            }
+        },
+    ) {
+        Text(tr(Texts.string.diagnostic_save))
+    }
+    if (busy) {
+        Text(tr(Texts.string.diagnostic_exporting), color = Accent)
+    } else if (feedback.isNotBlank()) {
+        Text(feedback, color = Accent)
+    }
     Text(tr(Texts.string.diagnostic_recent), fontSize = 14.sp)
     if (reports.size > 1)
         reports.forEachIndexed { index, text ->
