@@ -1,17 +1,34 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "rgb.glsl"
-layout(local_size_x=64) in;
-layout(r32f,binding=0) readonly uniform image2DArray src;
-layout(r32f,binding=1)  uniform image2DArray dst;
-layout(binding=2,std430) buffer Scratch {float linear[];};
-layout(push_constant) uniform Push {uint count,srcStride,srcOffset,dstStride,dstOffset,op;float amount;} p;
+layout(local_size_x = 64) in;
+layout(r32f, binding = 0) readonly uniform image2DArray src;
+layout(r32f, binding = 1) uniform image2DArray dst;
+
+layout(binding = 2, std430) buffer Scratch {
+    float linear[];
+};
+
+layout(push_constant) uniform Push {
+    uint count, srcStride, srcOffset, dstStride, dstOffset, op;
+    float amount;
+} p;
+
 void main() {
-    uint i=gl_GlobalInvocationID.x+gl_GlobalInvocationID.y*gl_NumWorkGroups.x*64u;
-    if(i>=p.count) return;
-    uint si=i*p.srcStride+p.srcOffset,di=i*p.dstStride+p.dstOffset;
-    float value=p.op==0u ? linear[si] : FC_READ(src, si);
-    if(p.op==1u) value=isnan(value)||isinf(value)?0.0:value;
-    if(p.op==2u) {precise float a=(1.0-p.amount)*value;precise float b=p.amount*FC_READ(dst, di);value=a+b;}
-    if(p.op==1u) linear[di]=value; else FC_WRITE(dst, di, value);
+    uint i = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 64u;
+    if (i >= p.count)
+        return;
+    uint si = i * p.srcStride + p.srcOffset, di = i * p.dstStride + p.dstOffset;
+    float value = p.op == 0u ? linear[si] : FC_READ(src, si);
+    if (p.op == 1u)
+        value = isnan(value) || isinf(value) ? 0.0 : value;
+    if (p.op == 2u) {
+        precise float a = (1.0 - p.amount) * value;
+        precise float b = p.amount * FC_READ(dst, di);
+        value = a + b;
+    }
+    if (p.op == 1u)
+        linear[di] = value;
+    else
+        FC_WRITE(dst, di, value);
 }

@@ -7,11 +7,14 @@
 #include "spektra.h"
 #include "runtime/params.h"
 #include "profiles/profile.h"
+
 namespace spk {
-void audit_spectral_dispatch(const float*,float*,int,int,double,double,double,const float*,uint32_t,const std::vector<float>&);
+void audit_spectral_dispatch(const float*, float*, int, int, double, double, double, const float*,
+                             uint32_t, const std::vector<float>&);
 extern thread_local uint32_t lab_grain_seed;
 extern thread_local float lab_grain_strength;
 extern std::atomic<const char*> lab_stage;
+
 struct LabRenderReport {
     LabRenderReport();
     ~LabRenderReport();
@@ -29,8 +32,12 @@ struct LabRenderReport {
 private:
     LabRenderReport* previous;
 };
+
 extern thread_local LabRenderReport* lab_render_report;
 void validate_lab_film_route(spk_engine*, const char* film, bool direct_scan);
-void lab_grain(const Profile&,const FilmingParams&,const std::vector<float>&,int,int,float*);
-namespace gpu { void lab_close_gpu(); }
+void lab_grain(const Profile&, const FilmingParams&, const std::vector<float>&, int, int, float*);
+
+namespace gpu {
+void lab_close_gpu();
+}
 }

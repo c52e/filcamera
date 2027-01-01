@@ -1,0 +1,19 @@
+# Apply to FILCamera-owned native sources and shaders only.
+BasedOnStyle: LLVM
+IndentWidth: 4
+ContinuationIndentWidth: 4
+ColumnLimit: 100
+LineEnding: LF
+BreakBeforeBraces: Attach
+SeparateDefinitionBlocks: Always
+AllowShortFunctionsOnASingleLine: Empty
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortLoopsOnASingleLine: false
+AllowShortBlocksOnASingleLine: Never
+SortIncludes: Never
+SortUsingDeclarations: Never
+FixNamespaceComments: false
+ReflowComments: false
+BreakStringLiterals: false
+PointerAlignment: Left
+AccessModifierOffset: -4

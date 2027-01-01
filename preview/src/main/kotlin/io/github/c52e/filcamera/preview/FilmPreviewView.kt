@@ -464,13 +464,14 @@ uniform mat4 uTextureMatrix;
 uniform vec2 uScale;
 uniform vec2 uRotation;
 out vec2 vUv;
+
 void main() {
-    vec2 p=vec2((gl_VertexID & 1)==0 ? -1.0 : 1.0, (gl_VertexID & 2)==0 ? -1.0 : 1.0);
-    gl_Position=vec4(p*uScale,0.0,1.0);
+    vec2 p = vec2((gl_VertexID & 1) == 0 ? -1.0 : 1.0, (gl_VertexID & 2) == 0 ? -1.0 : 1.0);
+    gl_Position = vec4(p * uScale, 0.0, 1.0);
     // uTextureMatrix already rotates/mirrors the sensor into natural device orientation.
     // uRotation only maps display coordinates back to that natural orientation.
-    vec2 q=vec2(uRotation.x*p.x-uRotation.y*p.y,uRotation.y*p.x+uRotation.x*p.y);
-    vUv=(uTextureMatrix*vec4(q*0.5+0.5,0.0,1.0)).xy;
+    vec2 q = vec2(uRotation.x * p.x - uRotation.y * p.y, uRotation.y * p.x + uRotation.x * p.y);
+    vUv = (uTextureMatrix * vec4(q * 0.5 + 0.5, 0.0, 1.0)).xy;
 }
 """
         const val FRAGMENT =
@@ -482,16 +483,28 @@ uniform vec3 uParams;
 uniform bool uBypass;
 in vec2 vUv;
 out vec4 color;
-vec3 decode(vec3 x) { x=max(x,vec3(0.0));return mix(x/12.92,pow((x+0.055)/1.055,vec3(2.4)),step(vec3(0.04045),x)); }
-vec3 encode(vec3 x) { return mix(12.92*x,1.055*pow(x,vec3(1.0/2.4))-0.055,step(vec3(0.0031308),x)); }
+
+vec3 decode(vec3 x) {
+    x = max(x, vec3(0.0));
+    return mix(x / 12.92, pow((x + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), x));
+}
+
+vec3 encode(vec3 x) {
+    return mix(12.92 * x, 1.055 * pow(x, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), x));
+}
+
 void main() {
-    vec3 camera=texture(uCamera,vUv).rgb;
-    if (uBypass) { color=vec4(camera,1.0); return; }
+    vec3 camera = texture(uCamera, vUv).rgb;
+    if (uBypass) {
+        color = vec4(camera, 1.0);
+        return;
+    }
     // ISP tone mapping cannot be inverted: this is a display-referred approximation.
-    vec3 x=decode(camera)*exp2(uParams.x);
-    if (uParams.z>0.5) x=vec3(dot(x,vec3(0.2126,0.7152,0.0722)));
-    vec3 p=pow(max(x,vec3(0.0))/0.18,vec3(uParams.y));
-    color=vec4(encode(p/(p+4.5555556)),1.0);
+    vec3 x = decode(camera) * exp2(uParams.x);
+    if (uParams.z > 0.5)
+        x = vec3(dot(x, vec3(0.2126, 0.7152, 0.0722)));
+    vec3 p = pow(max(x, vec3(0.0)) / 0.18, vec3(uParams.y));
+    color = vec4(encode(p / (p + 4.5555556)), 1.0);
 }
 """
     }
