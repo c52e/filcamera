@@ -111,15 +111,25 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun work(
-        stage: String = "operation",
-        code: String = "APP-010",
+    private enum class WorkStage(val label: String, val code: String) {
+        IMPORT_PHOTOS("import-photos", "IO-001"),
+        EXPORT_ORIGINAL("export-original", "IO-002"),
+        PUBLISH_GALLERY("publish-gallery", "SAVE-002"),
+        EXPORT_ORIGINALS("export-originals", "IO-002"),
+        PUBLISH_GALLERY_BATCH("publish-gallery-batch", "SAVE-002"),
+        DELETE("delete", "LIB-002"),
+        DELETE_BATCH("delete-batch", "LIB-003"),
+        OPEN_EDITOR("open-editor", "EDIT-001"),
+    }
+
+    private fun work(
+        stage: WorkStage,
         persistentResult: () -> Boolean = { false },
         body: () -> String,
     ) {
         if (mutable.value.working) return
         val operation = java.util.UUID.randomUUID().toString().take(8)
-        LocalDiagnostics.event("WORK.start", "operation=$operation stage=$stage")
+        LocalDiagnostics.event("WORK.start", "operation=$operation stage=${stage.label}")
         mutable.value = mutable.value.copy(working = true)
         FilmWorker.execute {
             var failed = false
@@ -129,8 +139,8 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
                 } catch (e: Exception) {
                     failed = true
                     LocalDiagnostics.failure(
-                        code,
-                        stage,
+                        stage.code,
+                        stage.label,
                         e.message ?: tr(Texts.string.operation_failed),
                         e,
                         "operation=$operation",
@@ -139,7 +149,7 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
             val persistent = failed || persistentResult()
             LocalDiagnostics.event(
                 "WORK.finish",
-                "operation=$operation stage=$stage failed=$failed",
+                "operation=$operation stage=${stage.label} failed=$failed",
             )
             main.post {
                 mutable.value =
@@ -162,7 +172,7 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
     fun import(uris: List<Uri>) {
         if (uris.isEmpty()) return
         var hasFailures = false
-        work("import-photos", "IO-001", persistentResult = { hasFailures }) {
+        work(WorkStage.IMPORT_PHOTOS, persistentResult = { hasFailures }) {
             val result =
                 repository.importPhotos(uris) { current, total ->
                     progress(Texts.string.importing_photos, current, total)
@@ -200,13 +210,13 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun export(photo: PhotoRepository.Photo, uri: Uri, suggestedName: String) =
-        work("export-original", "IO-002") {
+        work(WorkStage.EXPORT_ORIGINAL) {
             repository.exportOriginal(photo, uri, suggestedName)
             tr(Texts.string.original_exported)
         }
 
     fun publish(photo: PhotoRepository.Photo, version: PhotoRepository.Version) =
-        work("publish-gallery", "SAVE-002") {
+        work(WorkStage.PUBLISH_GALLERY) {
             repository.publish(photo, version)
             tr(Texts.string.saved_to_system_gallery)
         }
@@ -214,7 +224,7 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
     fun exportOriginals(ids: Set<String>, tree: Uri) {
         if (ids.isEmpty()) return
         var hasFailures = false
-        work("export-originals", "IO-002", persistentResult = { hasFailures }) {
+        work(WorkStage.EXPORT_ORIGINALS, persistentResult = { hasFailures }) {
             val library = mutable.value
             val photos =
                 (if (library.libraryLoaded) library.photos else repository.scan()).filter {
@@ -253,7 +263,7 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
         val photos = mutable.value.photos.filter { it.id in ids }
         if (photos.isEmpty()) return
         var hasFailures = false
-        work("publish-gallery-batch", "SAVE-002", persistentResult = { hasFailures }) {
+        work(WorkStage.PUBLISH_GALLERY_BATCH, persistentResult = { hasFailures }) {
             val result =
                 publishLatest(
                     photos,
@@ -299,7 +309,7 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun delete(photo: PhotoRepository.Photo, version: PhotoRepository.Version?) =
-        work("delete", "LIB-002") {
+        work(WorkStage.DELETE) {
             if (version == null) repository.deletePhoto(photo)
             else repository.deleteVersion(photo, version)
             ""
@@ -307,7 +317,7 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
 
     fun deletePhotos(ids: Set<String>) {
         val photos = mutable.value.photos.filter { it.id in ids }
-        work("delete-batch", "LIB-003") {
+        work(WorkStage.DELETE_BATCH) {
             var failed = 0
             photos.forEach { photo ->
                 try {
@@ -337,7 +347,7 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
         current: () -> Boolean = { true },
         done: () -> Unit,
     ) {
-        work("open-editor", "EDIT-001") {
+        work(WorkStage.OPEN_EDITOR) {
             val recipe = repository.recipe(photo, version)
             main.post {
                 if (current()) {

@@ -71,7 +71,7 @@ object FocalOptions {
                         "crop:${target.toInt()}",
                         lenses
                             .filter { it.equivalentMm?.let { n -> n <= target } == true }
-                            .maxByOrNull { it.equivalentMm!! },
+                            .maxWithOrNull(compareBy { it.equivalentMm }),
                         target,
                         target,
                     )

@@ -623,7 +623,7 @@ class PhotoRepository(private val context: Context) {
                 )
                 .delete()
         } else {
-            val dir = inside(photo.source.parentFile!!)
+            val dir = inside(requireNotNull(photo.source.parentFile))
             require(dir.parentFile == File(lab, "pairs").canonicalFile)
             dir.listFiles()?.filter { it.isFile }?.forEach { check(inside(it).delete()) }
             check(dir.delete())
@@ -649,8 +649,9 @@ class PhotoRepository(private val context: Context) {
         private const val MAX_IMPORT_FILE_BYTES = 256L * 1024 * 1024
 
         fun atomic(file: File, value: JSONObject) {
-            file.parentFile!!.mkdirs()
-            val pending = File(file.parentFile, file.name + ".pending")
+            val parent = requireNotNull(file.parentFile)
+            parent.mkdirs()
+            val pending = File(parent, file.name + ".pending")
             try {
                 pending.writeText(value.toString(2))
                 java.nio.file.Files.move(

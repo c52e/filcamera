@@ -18,10 +18,10 @@ import kotlin.math.roundToInt
 internal fun QuickCameraControl(
     model: CameraViewModel,
     camera: CameraCoordinator.State,
-    panel: String,
+    panel: AppPanel,
     vertical: Boolean = false,
 ) {
-    val wb = panel == "wb"
+    val wb = panel == AppPanel.WB
     val range = camera.whiteBalance.range
     val minimum = if (wb) range?.minimum ?: 2000 else camera.info?.evMin ?: 0
     val maximum = if (wb) range?.maximum ?: 10000 else camera.info?.evMax ?: 0

@@ -11,8 +11,6 @@ import androidx.compose.ui.semantics.semantics
 import io.github.c52e.filcamera.strings.R as Texts
 import io.github.c52e.filcamera.strings.tr
 
-internal fun isCameraAdjustment(panel: String) = panel in setOf("recipe", "stock", "ev", "wb")
-
 /**
  * A sibling of the preview, never a dialog or a scrim. Shares all model callbacks with the editor.
  */

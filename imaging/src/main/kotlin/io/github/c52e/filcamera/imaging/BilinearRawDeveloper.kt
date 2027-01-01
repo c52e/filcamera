@@ -65,7 +65,7 @@ internal class StreamingRawDeveloper(
                 val slot = sy % rowCount
                 if (rowIds[slot] != sy) {
                     val target = mosaic[slot]
-                    if (shadingRow != null) shadingRows!!.fill(shadingRow, sy)
+                    if (shadingRows != null && shadingRow != null) shadingRows.fill(shadingRow, sy)
                     for (x in 0 until cw) {
                         val site = ((sy + top) and 1) * 2 + ((x + left) and 1)
                         val channel = pattern.channels[site]
@@ -148,8 +148,8 @@ internal class StreamingRawDeveloper(
                     val r: Float
                     val g: Float
                     val b: Float
-                    if (directional) {
-                        g = gc!![x]
+                    if (gc != null && ga != null && gb != null) {
+                        g = gc[x]
                         if (channel == 0 || channel == 3) {
                             val a = previous[xl]
                             val b0 = previous[xr]
@@ -157,10 +157,8 @@ internal class StreamingRawDeveloper(
                             val d = next[xr]
                             val estimate =
                                 g +
-                                    ((a - ga!![xl]) +
-                                        (b0 - ga[xr]) +
-                                        (c0 - gb!![xl]) +
-                                        (d - gb[xr])) * .25f
+                                    ((a - ga[xl]) + (b0 - ga[xr]) + (c0 - gb[xl]) + (d - gb[xr])) *
+                                        .25f
                             val opposite =
                                 estimate.coerceIn(
                                     min(min(a, b0), min(c0, d)),
@@ -175,7 +173,7 @@ internal class StreamingRawDeveloper(
                                     max(current[xl], current[xr]),
                                 )
                             val vertical =
-                                (g + (previous[x] - ga!![x] + next[x] - gb!![x]) * .5f).coerceIn(
+                                (g + (previous[x] - ga[x] + next[x] - gb[x]) * .5f).coerceIn(
                                     min(previous[x], next[x]),
                                     max(previous[x], next[x]),
                                 )

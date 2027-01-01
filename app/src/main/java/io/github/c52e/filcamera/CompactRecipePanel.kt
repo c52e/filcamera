@@ -147,7 +147,7 @@ private fun RecipeItem.value(r: FilmRecipe): String =
             else FilmStocks.papers.getValue(r.paperProfile).subtitle
         else ->
             toggle(r)?.let { if (it) tr(Texts.string.on) else tr(Texts.string.off) }
-                ?: dial(r)!!.let { it.format(it.value) }
+                ?: checkNotNull(dial(r)) { "Missing dial for $this" }.let { it.format(it.value) }
     }
 
 /** Fixed viewport. Camera effects keep their adjustment on the same page as the options. */

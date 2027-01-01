@@ -88,8 +88,8 @@ internal fun CameraScreen(
     permission: Boolean,
     epoch: Int,
     landscape: Boolean,
-    panel: String,
-    openPanel: (String) -> Unit,
+    panel: AppPanel,
+    openPanel: (AppPanel) -> Unit,
     openLibrary: () -> Unit,
     capture: () -> Unit,
     requestPermission: () -> Unit,
@@ -169,8 +169,8 @@ internal fun CameraScreen(
             else Icon(CameraIcons.Photo, null, Modifier.size(24.dp), tint = Muted)
         }
     }
-    val adjusting = panel == "recipe" || panel == "stock"
-    val quick = panel == "ev" || panel == "wb"
+    val adjusting = panel.isRecipe
+    val quick = panel.isQuickControl
     @Composable
     fun whiteBalanceButton() {
         if (camera.whiteBalance.supported && !camera.switching)
@@ -182,7 +182,7 @@ internal fun CameraScreen(
                     if (camera.whiteBalance.selection.manual)
                         "${camera.whiteBalance.selection.kelvin} K"
                     else tr(Texts.string.auto),
-                selected = panel == "wb",
+                selected = panel == AppPanel.WB,
                 hint =
                     if (
                         camera.whiteBalance.controlSource ==
@@ -191,7 +191,7 @@ internal fun CameraScreen(
                         tr(Texts.string.white_balance_lens_calibration)
                     else tr(Texts.string.white_balance),
             ) {
-                openPanel(if (panel == "wb") "" else "wb")
+                openPanel(if (panel == AppPanel.WB) AppPanel.NONE else AppPanel.WB)
             }
     }
     @Composable
@@ -202,10 +202,10 @@ internal fun CameraScreen(
                 tr(Texts.string.exposure),
                 camera.info != null && !camera.busy,
                 value = "%+.1f EV".format(camera.ev * (camera.info?.evStep ?: 0f)),
-                selected = panel == "ev",
+                selected = panel == AppPanel.EV,
                 hint = tr(Texts.string.camera_exposure_compensation),
             ) {
-                openPanel(if (panel == "ev") "" else "ev")
+                openPanel(if (panel == AppPanel.EV) AppPanel.NONE else AppPanel.EV)
             }
             whiteBalanceButton()
         }
@@ -306,7 +306,7 @@ internal fun CameraScreen(
                                 maxLines = if (diagnostic) 9 else 3,
                             )
                             if (diagnostic)
-                                TextButton(onClick = { openPanel("diagnostics") }) {
+                                TextButton(onClick = { openPanel(AppPanel.DIAGNOSTICS) }) {
                                     Text(tr(Texts.string.diagnostic_details))
                                 }
                         }
@@ -329,7 +329,9 @@ internal fun CameraScreen(
             },
             tools = {
                 if (adjusting)
-                    CameraAdjustments(model, recipe, { openPanel("") }) { shutter(48.dp) }
+                    CameraAdjustments(model, recipe, { openPanel(AppPanel.NONE) }) {
+                        shutter(48.dp)
+                    }
                 else if (landscape)
                     Column(
                         Modifier.fillMaxSize().padding(horizontal = 8.dp),
@@ -337,7 +339,7 @@ internal fun CameraScreen(
                         verticalArrangement = Arrangement.SpaceEvenly,
                     ) {
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                            action(tr(Texts.string.settings)) { openPanel("settings") }
+                            action(tr(Texts.string.settings)) { openPanel(AppPanel.SETTINGS) }
                         }
                         LazyRow(
                             Modifier.fillMaxWidth(),
@@ -358,7 +360,7 @@ internal fun CameraScreen(
                         ) {
                             library()
                             shutter()
-                            action(tr(Texts.string.color)) { openPanel("recipe") }
+                            action(tr(Texts.string.color)) { openPanel(AppPanel.RECIPE) }
                         }
                     }
                 else
@@ -386,7 +388,7 @@ internal fun CameraScreen(
                         ) {
                             library()
                             shutter()
-                            action(tr(Texts.string.color)) { openPanel("recipe") }
+                            action(tr(Texts.string.color)) { openPanel(AppPanel.RECIPE) }
                         }
                     }
             },
@@ -402,7 +404,7 @@ internal fun CameraScreen(
                             letterSpacing = 3.sp,
                             modifier = Modifier.weight(1f),
                         )
-                        action(tr(Texts.string.settings)) { openPanel("settings") }
+                        action(tr(Texts.string.settings)) { openPanel(AppPanel.SETTINGS) }
                     }
             },
         )

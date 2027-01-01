@@ -103,14 +103,14 @@ internal fun CameraApp(model: CameraViewModel = viewModel()) {
     val camera by model.camera.state.collectAsState()
     val edit by model.editor.state.collectAsState()
     val context = LocalContext.current
-    var page by rememberSaveable { mutableStateOf("camera") }
+    var page by rememberSaveable(stateSaver = AppPage.saver) { mutableStateOf(AppPage.CAMERA) }
     // Keep the library position while its grid is absent on photo/editor/camera pages.
     val libraryGridState = rememberLazyGridState()
     var selectedId by rememberSaveable { mutableStateOf("") }
     var versionId by rememberSaveable { mutableStateOf("") }
     var previewEpoch by remember { mutableIntStateOf(0) }
-    var panel by rememberSaveable { mutableStateOf("") }
-    var deletion by remember { mutableStateOf("") }
+    var panel by rememberSaveable(stateSaver = AppPanel.saver) { mutableStateOf(AppPanel.NONE) }
+    var deletion by remember { mutableStateOf<DeletionTarget?>(null) }
     var selectedPhotos by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
     var batchDelete by rememberSaveable { mutableStateOf(false) }
     fun togglePhoto(id: String) {
@@ -118,7 +118,7 @@ internal fun CameraApp(model: CameraViewModel = viewModel()) {
             ArrayList(if (id in selectedPhotos) selectedPhotos - id else selectedPhotos + id)
     }
     LaunchedEffect(page, ui.photos, ui.libraryLoaded) {
-        if (page != "library") selectedPhotos = arrayListOf()
+        if (page != AppPage.LIBRARY) selectedPhotos = arrayListOf()
         else if (ui.libraryLoaded && selectedPhotos.isNotEmpty()) {
             val available = ui.photos.mapTo(hashSetOf()) { it.id }
             selectedPhotos = ArrayList(selectedPhotos.filter { it in available })
@@ -172,8 +172,8 @@ internal fun CameraApp(model: CameraViewModel = viewModel()) {
         )
     var editExpanded by rememberSaveable { mutableStateOf(true) }
     LaunchedEffect(page) {
-        LocalDiagnostics.event("UI.page", page)
-        if (page != "edit") editExpanded = true
+        LocalDiagnostics.event("UI.page", page.id)
+        if (page != AppPage.EDIT) editExpanded = true
     }
     LaunchedEffect(edit.message) {
         if (edit.message.contains("FILCamera ")) model.message(edit.message)
@@ -181,27 +181,27 @@ internal fun CameraApp(model: CameraViewModel = viewModel()) {
     val photo = ui.photos.firstOrNull { it.id == selectedId }
     val version = photo?.versions?.firstOrNull { it.id == versionId } ?: photo?.latest
     fun back() {
-        if (page == "edit" && edit.saving) return
-        panel = ""
-        if (page == "edit") {
+        if (page == AppPage.EDIT && edit.saving) return
+        panel = AppPanel.NONE
+        if (page == AppPage.EDIT) {
             model.editor.close()
-            page = "photo"
-        } else if (page == "photo") page = "library" else page = "camera"
+            page = AppPage.PHOTO
+        } else if (page == AppPage.PHOTO) page = AppPage.LIBRARY else page = AppPage.CAMERA
     }
-    BackHandler(page != "camera" || panel.isNotEmpty()) {
+    BackHandler(page != AppPage.CAMERA || panel != AppPanel.NONE) {
         if (batchDelete) batchDelete = false
         else if (selectedPhotos.isNotEmpty()) selectedPhotos = arrayListOf()
-        else if (panel.isNotEmpty()) panel = "" else back()
+        else if (panel != AppPanel.NONE) panel = AppPanel.NONE else back()
     }
     LaunchedEffect(page, photo?.id) {
-        if (page == "edit" && photo != null && !model.editor.isOpen)
-            model.edit(photo, version, { page == "edit" && selectedId == photo.id }) {}
+        if (page == AppPage.EDIT && photo != null && !model.editor.isOpen)
+            model.edit(photo, version, { page == AppPage.EDIT && selectedId == photo.id }) {}
     }
     val owner = LocalLifecycleOwner.current
     LaunchedEffect(owner, ui.batchFailedIds) {
         val failedIds = ui.batchFailedIds ?: return@LaunchedEffect
         owner.lifecycle.withResumed {
-            if (page == "library" && selectedPhotos.isNotEmpty())
+            if (page == AppPage.LIBRARY && selectedPhotos.isNotEmpty())
                 selectedPhotos = ArrayList(failedIds)
             model.consumeBatchResult()
         }
@@ -219,7 +219,7 @@ internal fun CameraApp(model: CameraViewModel = viewModel()) {
         onDispose { owner.lifecycle.removeObserver(observer) }
     }
     DisposableEffect(page, owner) {
-        val editing = page == "edit"
+        val editing = page == AppPage.EDIT
         val observer = LifecycleEventObserver { _, event ->
             if (editing) {
                 if (event == Lifecycle.Event.ON_STOP) model.editor.pause()
@@ -242,7 +242,7 @@ internal fun CameraApp(model: CameraViewModel = viewModel()) {
                 versionId = result.id
                 model.refresh()
                 model.editor.close()
-                page = "photo"
+                page = AppPage.PHOTO
             }
             model.message(error.orEmpty())
         }
@@ -288,7 +288,7 @@ internal fun CameraApp(model: CameraViewModel = viewModel()) {
                     if (error != null || ui.messagePersistent)
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                             if (text.contains("FILCamera "))
-                                TextButton(onClick = { panel = "diagnostics" }) {
+                                TextButton(onClick = { panel = AppPanel.DIAGNOSTICS }) {
                                     Text(tr(Texts.string.diagnostic_details))
                                 }
                             TextButton(
@@ -317,7 +317,7 @@ internal fun CameraApp(model: CameraViewModel = viewModel()) {
     Surface(Modifier.fillMaxSize()) {
         Box(Modifier.fillMaxSize().safeDrawingPadding()) {
             Column(Modifier.fillMaxSize()) {
-                if (page == "camera") {
+                if (page == AppPage.CAMERA) {
                     CameraScreen(
                         model,
                         camera,
@@ -328,7 +328,7 @@ internal fun CameraApp(model: CameraViewModel = viewModel()) {
                         landscape,
                         panel,
                         openPanel = { panel = it },
-                        openLibrary = { page = "library" },
+                        openLibrary = { page = AppPage.LIBRARY },
                         capture = {
                             model.capture(
                                 model.captureOrientation.displayDegreesForCapture(rotation(context))
@@ -341,7 +341,7 @@ internal fun CameraApp(model: CameraViewModel = viewModel()) {
                         notice = { notice() },
                     )
                 } else {
-                    if (page != "edit")
+                    if (page != AppPage.EDIT)
                         Row(
                             Modifier.fillMaxWidth().padding(horizontal = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -361,15 +361,16 @@ internal fun CameraApp(model: CameraViewModel = viewModel()) {
                                     tr(Texts.string.value_selected, selectedPhotos.size)
                                 else
                                     when (page) {
-                                        "library" -> tr(Texts.string.library)
-                                        "edit" -> tr(Texts.string.darkroom)
-                                        else -> tr(Texts.string.photo)
+                                        AppPage.LIBRARY -> tr(Texts.string.library)
+                                        AppPage.EDIT -> tr(Texts.string.darkroom)
+                                        AppPage.CAMERA,
+                                        AppPage.PHOTO -> tr(Texts.string.photo)
                                     },
                                 fontSize = 20.sp,
                                 fontWeight = FontWeight.Medium,
                                 modifier = Modifier.weight(1f),
                             )
-                            if (page == "library") {
+                            if (page == AppPage.LIBRARY) {
                                 if (selectedPhotos.isNotEmpty()) {
                                     @Composable
                                     fun selectionAction(
@@ -420,7 +421,8 @@ internal fun CameraApp(model: CameraViewModel = viewModel()) {
                             }
                         }
                     when (page) {
-                        "library" -> {
+                        AppPage.CAMERA -> Unit
+                        AppPage.LIBRARY -> {
                             if (ui.photos.isEmpty())
                                 Box(
                                     Modifier.weight(1f).fillMaxWidth(),
@@ -455,7 +457,7 @@ internal fun CameraApp(model: CameraViewModel = viewModel()) {
                                                         else {
                                                             selectedId = entry.id
                                                             versionId = entry.latest?.id.orEmpty()
-                                                            page = "photo"
+                                                            page = AppPage.PHOTO
                                                         }
                                                     },
                                                 )
@@ -502,7 +504,7 @@ internal fun CameraApp(model: CameraViewModel = viewModel()) {
                                     }
                                 }
                         }
-                        "photo" -> {
+                        AppPage.PHOTO -> {
                             if (photo == null)
                                 Box(
                                     Modifier.weight(1f).fillMaxWidth(),
@@ -552,23 +554,26 @@ internal fun CameraApp(model: CameraViewModel = viewModel()) {
                                                 model.edit(
                                                     photo,
                                                     version,
-                                                    { page == "photo" && selectedId == photo.id },
+                                                    {
+                                                        page == AppPage.PHOTO &&
+                                                            selectedId == photo.id
+                                                    },
                                                 ) {
-                                                    page = "edit"
+                                                    page = AppPage.EDIT
                                                 }
                                             },
                                             enabled = !ui.working,
                                         ) {
                                             Text(tr(Texts.string.edit_and_develop))
                                         }
-                                        TextButton(onClick = { panel = "photoActions" }) {
+                                        TextButton(onClick = { panel = AppPanel.PHOTO_ACTIONS }) {
                                             Text(tr(Texts.string.more))
                                         }
                                     }
                                 }
                             }
                         }
-                        "edit" ->
+                        AppPage.EDIT ->
                             EditorScreen(
                                 edit,
                                 version?.file ?: photo?.displayFile,
@@ -596,7 +601,7 @@ internal fun CameraApp(model: CameraViewModel = viewModel()) {
                         )
                 }
             // An overlay never participates in measuring the photo, grid or controls.
-            if (page != "camera" && page != "edit")
+            if (page != AppPage.CAMERA && page != AppPage.EDIT)
                 Box(Modifier.align(Alignment.TopCenter).padding(top = 56.dp)) { notice() }
         }
     }
@@ -628,12 +633,15 @@ internal fun CameraApp(model: CameraViewModel = viewModel()) {
                 TextButton(onClick = { batchDelete = false }) { Text(tr(Texts.string.cancel)) }
             },
         )
-    if (panel.isNotEmpty() && !(page == "camera" && isCameraAdjustment(panel)))
-        CameraParameterPanel(landscape && page == "camera", onDismiss = { panel = "" }) {
+    if (panel != AppPanel.NONE && !(page == AppPage.CAMERA && panel.isCameraAdjustment))
+        CameraParameterPanel(
+            landscape && page == AppPage.CAMERA,
+            onDismiss = { panel = AppPanel.NONE },
+        ) {
             Column(
                 Modifier.fillMaxWidth()
                     .then(
-                        if (landscape && page == "camera") Modifier.fillMaxHeight()
+                        if (landscape && page == AppPage.CAMERA) Modifier.fillMaxHeight()
                         else
                             Modifier.heightIn(
                                 max = (LocalConfiguration.current.screenHeightDp * .8f).dp
@@ -644,7 +652,12 @@ internal fun CameraApp(model: CameraViewModel = viewModel()) {
                     .padding(bottom = 28.dp)
             ) {
                 when (panel) {
-                    "settings" -> {
+                    AppPanel.NONE,
+                    AppPanel.RECIPE,
+                    AppPanel.STOCK,
+                    AppPanel.EV,
+                    AppPanel.WB -> Unit
+                    AppPanel.SETTINGS -> {
                         val autoSaveToGallery by
                             model.preferences.autoSaveToGallery.collectAsState()
                         Text("FILCamera", fontSize = 26.sp, fontWeight = FontWeight.Bold)
@@ -680,24 +693,24 @@ internal fun CameraApp(model: CameraViewModel = viewModel()) {
                         GuideSettings(model.preferences)
                         TextButton(
                             onClick = {
-                                page = "library"
-                                panel = ""
+                                page = AppPage.LIBRARY
+                                panel = AppPanel.NONE
                             }
                         ) {
                             Text(tr(Texts.string.open_photo_library))
                         }
-                        TextButton(onClick = { panel = "license" }) {
+                        TextButton(onClick = { panel = AppPanel.LICENSE }) {
                             Text(tr(Texts.string.open_source_licenses_and_attribution))
                         }
-                        TextButton(onClick = { panel = "diagnostics" }) {
+                        TextButton(onClick = { panel = AppPanel.DIAGNOSTICS }) {
                             Text(tr(Texts.string.diagnostic_details))
                         }
-                        TextButton(onClick = { panel = "developer" }) {
+                        TextButton(onClick = { panel = AppPanel.DEVELOPER }) {
                             Text(tr(Texts.string.developer_options))
                         }
                     }
-                    "diagnostics" -> DiagnosticsPanel()
-                    "license" -> {
+                    AppPanel.DIAGNOSTICS -> DiagnosticsPanel()
+                    AppPanel.LICENSE -> {
                         Text(tr(Texts.string.open_source_licenses), fontSize = 24.sp)
                         val notice by
                             produceState("") {
@@ -711,7 +724,7 @@ internal fun CameraApp(model: CameraViewModel = viewModel()) {
                             }
                         Text(notice, fontSize = 12.sp)
                     }
-                    "developer" -> {
+                    AppPanel.DEVELOPER -> {
                         Text(tr(Texts.string.diagnostics), fontSize = 24.sp)
                         var comparison by remember { mutableStateOf(model.camera.comparison) }
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -736,7 +749,7 @@ internal fun CameraApp(model: CameraViewModel = viewModel()) {
                         }
                         Text(camera.diagnostics, fontSize = 12.sp, color = Muted)
                     }
-                    "photoActions" ->
+                    AppPanel.PHOTO_ACTIONS ->
                         if (photo != null) {
                             Text(tr(Texts.string.photo_actions), fontSize = 22.sp)
                             if (version != null) {
@@ -763,7 +776,7 @@ internal fun CameraApp(model: CameraViewModel = viewModel()) {
                                                 tr(Texts.string.share_photo),
                                             )
                                         )
-                                        panel = ""
+                                        panel = AppPanel.NONE
                                     }
                                 ) {
                                     Text(tr(Texts.string.share_jpg))
@@ -771,15 +784,15 @@ internal fun CameraApp(model: CameraViewModel = viewModel()) {
                                 TextButton(
                                     onClick = {
                                         model.publish(photo, version)
-                                        panel = ""
+                                        panel = AppPanel.NONE
                                     }
                                 ) {
                                     Text(tr(Texts.string.save_to_system_gallery))
                                 }
                                 TextButton(
                                     onClick = {
-                                        deletion = "version"
-                                        panel = ""
+                                        deletion = DeletionTarget.VERSION
+                                        panel = AppPanel.NONE
                                     }
                                 ) {
                                     Text(tr(Texts.string.delete_this_developed_version))
@@ -788,7 +801,7 @@ internal fun CameraApp(model: CameraViewModel = viewModel()) {
                             TextButton(
                                 enabled = exportId.isEmpty(),
                                 onClick = {
-                                    panel = ""
+                                    panel = AppPanel.NONE
                                     exportScope.launch {
                                         try {
                                             val name =
@@ -796,7 +809,7 @@ internal fun CameraApp(model: CameraViewModel = viewModel()) {
                                                     model.repository.originalExportName(photo)
                                                 }
                                             if (
-                                                page != "photo" ||
+                                                page != AppPage.PHOTO ||
                                                     selectedId != photo.id ||
                                                     exportId.isNotEmpty()
                                             )
@@ -829,8 +842,8 @@ internal fun CameraApp(model: CameraViewModel = viewModel()) {
                             }
                             TextButton(
                                 onClick = {
-                                    deletion = "photo"
-                                    panel = ""
+                                    deletion = DeletionTarget.PHOTO
+                                    panel = AppPanel.NONE
                                 }
                             ) {
                                 Text(
@@ -842,34 +855,37 @@ internal fun CameraApp(model: CameraViewModel = viewModel()) {
                 }
             }
         }
-    if (deletion.isNotEmpty() && photo != null)
+    if (deletion != null && photo != null)
         AlertDialog(
-            onDismissRequest = { deletion = "" },
+            onDismissRequest = { deletion = null },
             title = {
                 Text(
-                    if (deletion == "photo") tr(Texts.string.delete_this_photo)
+                    if (deletion == DeletionTarget.PHOTO) tr(Texts.string.delete_this_photo)
                     else tr(Texts.string.delete_this_version)
                 )
             },
             text = {
                 Text(
-                    if (deletion == "photo") tr(Texts.string.delete_photo_confirmation)
+                    if (deletion == DeletionTarget.PHOTO) tr(Texts.string.delete_photo_confirmation)
                     else tr(Texts.string.delete_version_confirmation)
                 )
             },
             confirmButton = {
                 TextButton(
                     onClick = {
-                        model.delete(photo, if (deletion == "version") version else null)
-                        if (deletion == "photo") page = "library"
-                        deletion = ""
+                        model.delete(
+                            photo,
+                            if (deletion == DeletionTarget.VERSION) version else null,
+                        )
+                        if (deletion == DeletionTarget.PHOTO) page = AppPage.LIBRARY
+                        deletion = null
                     }
                 ) {
                     Text(tr(Texts.string.delete))
                 }
             },
             dismissButton = {
-                TextButton(onClick = { deletion = "" }) { Text(tr(Texts.string.cancel)) }
+                TextButton(onClick = { deletion = null }) { Text(tr(Texts.string.cancel)) }
             },
         )
 }

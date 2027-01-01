@@ -145,8 +145,8 @@ internal constructor(
             { s ->
                 main.post {
                     if (!active || s.requestTag != switchSerial) return@post
-                    if (s.failedRoute != null) {
-                        switchFailed(s.failedRoute!!, s.message)
+                    s.failedRoute?.let { failedRoute ->
+                        switchFailed(failedRoute, s.message)
                         return@post
                     }
                     val old = mutable.value

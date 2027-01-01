@@ -140,6 +140,21 @@ class CameraController(
     private val sensorSample: (Long, CaptureResult) -> Unit = { _, _ -> },
     private val focusChanged: (Long, TapFocusStatus) -> Unit = { _, _ -> },
 ) : Closeable {
+    private enum class FailureStage(val code: String, val label: String) {
+        CHARACTERISTICS("CAM-012", "characteristics"),
+        CONFIGURE("CAM-013", "configure"),
+        OPEN("CAM-014", "open"),
+        SESSION_CONFIGURE("CAM-020", "session-configure"),
+        SESSION_CONFIGURE_INJECTED("CAM-020", "session-configure-injected"),
+        SESSION_CREATE("CAM-020", "session-create"),
+        PREVIEW_FALLBACK("CAM-020", "preview-fallback"),
+        PREVIEW_REQUEST("CAM-021", "preview-request"),
+        DISCONNECTED("CAM-030", "disconnected"),
+        DEVICE_ERROR("CAM-031", "device-error"),
+        CAPTURE("CAM-040", "capture"),
+        CONTROL("CAM-099", "camera-control"),
+    }
+
     private val manager = context.getSystemService(CameraManager::class.java)
     private val thread = HandlerThread("Camera2").apply { start() }
     private val handler = Handler(thread.looper)
@@ -694,7 +709,7 @@ class CameraController(
             previewTexture = texture
             previewConfigured = configured
             previewTargetMm = targetMm
-            var phase = "characteristics"
+            var phase = FailureStage.CHARACTERISTICS
             LocalDiagnostics.event("CAM.start", "attempt=$requestTag $selectedRoute")
             LocalDiagnostics.event(
                 "CAM.inventory",
@@ -714,23 +729,14 @@ class CameraController(
                     if (selectedRoute.physicalId != null)
                         logicalChars?.availablePhysicalCameraRequestKeys?.toSet() ?: emptySet()
                     else emptySet()
-                phase = "configure"
+                phase = FailureStage.CONFIGURE
                 configure(selectedRoute, requireNotNull(chars), texture, targetMm, configured)
-                phase = "open"
+                phase = FailureStage.OPEN
                 LocalDiagnostics.event("CAM.open", "attempt=$requestTag id=${selectedRoute.openId}")
                 open(selectedRoute.openId, gen)
             } catch (e: Exception) {
                 android.util.Log.e("Camera2", "Could not start route $selectedRoute", e)
-                fail(
-                    tr(Texts.string.could_not_open_camera_value, e.message),
-                    when (phase) {
-                        "characteristics" -> "CAM-012"
-                        "configure" -> "CAM-013"
-                        else -> "CAM-014"
-                    },
-                    e,
-                    phase,
-                )
+                fail(tr(Texts.string.could_not_open_camera_value, e.message), phase, e)
             }
         }
     }
@@ -830,7 +836,7 @@ class CameraController(
             "route=$selectedRoute targetMm=$targetMm input=$preview scale=$scale effective=${preview.width*scale}x${preview.height*scale} minFrameDurationNs=${chosen.minFrameDurationNs}",
         )
         val range = c[CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE]
-        info =
+        val baseInfo =
             CameraInfo(
                 selectedRoute.openId,
                 true,
@@ -848,11 +854,12 @@ class CameraController(
                 previewStreams = streams,
             )
         ev =
-            (if (info!!.evStep > 0f) (previousEv / info!!.evStep).roundToInt() else 0).coerceIn(
-                info!!.evMin,
-                info!!.evMax,
+            (if (baseInfo.evStep > 0f) (previousEv / baseInfo.evStep).roundToInt() else 0).coerceIn(
+                baseInfo.evMin,
+                baseInfo.evMax,
             )
-        info = info!!.copy(ev = ev)
+        val configuredInfo = baseInfo.copy(ev = ev)
+        info = configuredInfo
         texture.setDefaultBufferSize(preview.width, preview.height)
         owner?.retire()
         val next =
@@ -872,7 +879,7 @@ class CameraController(
             },
             handler,
         )
-        configured(info!!)
+        configured(configuredInfo)
     }
 
     @SuppressLint("MissingPermission")
@@ -901,8 +908,7 @@ class CameraController(
                         if (gen == generation)
                             fail(
                                 tr(Texts.string.camera_disconnected_please_retry),
-                                "CAM-030",
-                                stage = "disconnected",
+                                FailureStage.DISCONNECTED,
                             )
                     }
 
@@ -915,8 +921,8 @@ class CameraController(
                         )
                         fail(
                             tr(Texts.string.camera2_error_value_please_retry, error),
-                            "CAM-031",
-                            stage = "device-error-$error",
+                            FailureStage.DEVICE_ERROR,
+                            deviceError = error,
                         )
                     }
 
@@ -968,7 +974,11 @@ class CameraController(
                             ) {
                                 injectedPreviewFailures++
                                 s.close()
-                                previewSessionFailed(gen, attempt, "session-configure-injected")
+                                previewSessionFailed(
+                                    gen,
+                                    attempt,
+                                    FailureStage.SESSION_CONFIGURE_INJECTED,
+                                )
                                 return
                             }
                             LocalDiagnostics.event(
@@ -983,29 +993,28 @@ class CameraController(
                             } catch (e: Exception) {
                                 fail(
                                     tr(Texts.string.preview_failed_value, e.message),
-                                    "CAM-021",
+                                    FailureStage.PREVIEW_REQUEST,
                                     e,
-                                    "preview-request",
                                 )
                             }
                         }
 
                         override fun onConfigureFailed(s: CameraCaptureSession) {
                             s.close()
-                            previewSessionFailed(gen, attempt, "session-configure")
+                            previewSessionFailed(gen, attempt, FailureStage.SESSION_CONFIGURE)
                         }
                     },
                 )
             )
         } catch (e: Exception) {
-            previewSessionFailed(gen, attempt, "session-create", e)
+            previewSessionFailed(gen, attempt, FailureStage.SESSION_CREATE, e)
         }
     }
 
     private fun previewSessionFailed(
         gen: Int,
         attempt: Long,
-        stage: String,
+        stage: FailureStage,
         cause: Exception? = null,
     ) {
         if (gen != generation || attempt != sessionAttempt) return
@@ -1023,9 +1032,8 @@ class CameraController(
         if (remaining.isEmpty()) {
             fail(
                 tr(Texts.string.device_rejected_this_lens_s_preview_raw_stream_combination),
-                "CAM-020",
-                cause,
                 stage,
+                cause,
             )
             return
         }
@@ -1035,7 +1043,7 @@ class CameraController(
             }
         LocalDiagnostics.event(
             "CAM.previewFallback",
-            "attempt=$requestTag route=$selectedRoute raw=${current.still} failed=${current.preview} next=${next.preview} stage=$stage",
+            "attempt=$requestTag route=$selectedRoute raw=${current.still} failed=${current.preview} next=${next.preview} stage=${stage.label}",
         )
         try {
             checkNotNull(previewTexture)
@@ -1047,15 +1055,16 @@ class CameraController(
         } catch (e: Exception) {
             fail(
                 tr(Texts.string.could_not_create_raw_session_value, e.message),
-                "CAM-020",
+                FailureStage.PREVIEW_FALLBACK,
                 e,
-                "preview-fallback",
             )
         }
     }
 
-    private fun sensorResult(total: TotalCaptureResult): CaptureResult? =
-        if (route?.physicalId == null) total else total.physicalCameraResults[route!!.physicalId]
+    private fun sensorResult(total: TotalCaptureResult): CaptureResult? {
+        val physicalId = route?.physicalId ?: return total
+        return total.physicalCameraResults[physicalId]
+    }
 
     private fun controls(builder: CaptureRequest.Builder) {
         builder.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
@@ -1462,7 +1471,8 @@ class CameraController(
 
     fun capture(film: FilmRecipe, displayDegrees: Int) {
         handler.post {
-            if (session == null || pending || processing || wbPending) return@post
+            val activeSession = session ?: return@post
+            if (pending || processing || wbPending) return@post
             recipe = film
             shotWb = wb
             val i = info ?: return@post
@@ -1494,7 +1504,7 @@ class CameraController(
                             CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_START,
                         )
                     }
-                session!!.capture(trigger.build(), previewCallback, handler)
+                activeSession.capture(trigger.build(), previewCallback, handler)
                 repeat()
                 focusTimeout =
                     Runnable { if (pending && !shooting) takeStill() }
@@ -1533,7 +1543,8 @@ class CameraController(
                         if (pending) abortCapture(tr(Texts.string.capture_timed_out_please_retry))
                     }
                     .also { handler.postDelayed(it, 10000) }
-            session!!.capture(
+            val activeSession = checkNotNull(session)
+            activeSession.capture(
                 request.build(),
                 object : CameraCaptureSession.CaptureCallback() {
                     private var captureTime: OffsetDateTime? = null
@@ -1631,8 +1642,8 @@ class CameraController(
     private fun abortCapture(message: String, cause: Throwable? = null) {
         val diagnostic =
             LocalDiagnostics.failure(
-                "CAM-040",
-                "capture",
+                FailureStage.CAPTURE.code,
+                FailureStage.CAPTURE.label,
                 message,
                 cause,
                 "attempt=$requestTag route=$route",
@@ -1693,15 +1704,15 @@ class CameraController(
 
     private fun fail(
         message: String,
-        code: String = "CAM-099",
+        stage: FailureStage = FailureStage.CONTROL,
         cause: Throwable? = null,
-        stage: String = "camera-control",
+        deviceError: Int? = null,
     ) {
         val failed = route
         val diagnostic =
             LocalDiagnostics.failure(
-                code,
-                stage,
+                stage.code,
+                if (deviceError == null) stage.label else "${stage.label}-$deviceError",
                 message,
                 cause,
                 "attempt=$requestTag open=${route?.openId} lens=${route?.lensId} physical=${route?.physicalId ?: "-"} preview=${latestResult!=null}",
